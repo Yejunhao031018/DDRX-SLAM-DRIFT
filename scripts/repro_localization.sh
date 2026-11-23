@@ -6,7 +6,8 @@
 #   bash scripts/repro_localization.sh              # 跑 baseline + render + jump（约 4 分钟）
 #   bash scripts/repro_localization.sh loop         # 走完整闭环（约 2 分钟）
 #   bash scripts/repro_localization.sh drift        # 完整闭环 + 注入平滑 LIO 漂移
-#   bash scripts/repro_localization.sh baseline     # 只跑某一个：baseline|render|jump|moving|loop|drift|driftrw|smoke
+#   bash scripts/repro_localization.sh loopdrift    # 完整闭环 + 全程平滑 LIO 漂移（约 2 分钟）
+#   bash scripts/repro_localization.sh baseline     # 只跑某一个：baseline|render|jump|moving|loop|drift|driftrw|loopdrift|smoke
 #
 # 说明：
 #   * 使用独立 ROS master 端口（默认随机空闲端口），不会干扰你已有的 roscore；
@@ -111,6 +112,8 @@ case "$CASE" in
                                  drift_mode:=smooth drift_xy:=3.0 drift_yaw:=5.0 drift_period:=30 ;;
   driftrw)  run_case driftrw  120 max_frames:=150 start_at:=150 hz:=10 \
                                  drift_mode:=randomwalk drift_xy:=1.0 drift_yaw:=1.5 drift_period:=120 ;;
+  loopdrift) run_case loopdrift 240 max_frames:=0 hz:=10 start_at:=0 \
+                                 drift_mode:=smooth drift_xy:=1.5 drift_yaw:=2.0 drift_period:=120 ;;
   smoke)    run_case smoke     80 max_frames:=40 start_at:=80 ;;
   *)
     echo "未知用例: $CASE（baseline|render|jump|moving|loop|drift|driftrw|smoke|all）" >&2
