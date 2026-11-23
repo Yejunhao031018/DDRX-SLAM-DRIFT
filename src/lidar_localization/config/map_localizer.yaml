@@ -17,15 +17,26 @@ yaw_search_range: 35.0  # yaw 搜索范围 (deg)
 jump_max_dist: 1.5      # 跟踪拒跳变：单帧平移增量上限 (m)。0.5 太严会拒掉正常纠偏
 jump_max_deg: 30.0      # 跟踪拒跳变：单帧旋转增量上限 (deg)
 scan_context_db: ""     # Scan Context 描述子库 .npz（build_scan_context.py 生成；空=不用全局重定位）
-lost_sc_thresh: 10    # 连续 LOST 多少帧后触发一次 Scan Context 全局找回
+lost_sc_thresh: 99999    # 连续 LOST 多少帧后触发全局重定位（需同时 lost_reloc_enable=true 才生效）
+lost_reloc_enable: false # LOST 触发的全局重定位总开关。默认关：FPFH/SC 在自相似场景会乱跳
+global_reloc_enable: true # 首帧无初值时的全局重定位总开关（false=只等 2D Pose Estimate，省 FPFH 初始化）
+sc_min_dist: 0.45        # Scan Context 命中阈值（越小越严；0.5 在自相似场景不可靠）
 match_hz: 2.0           # 地图配准频率（Hz）：LIO 10Hz 连续输出，配准做纠偏（1Hz 太慢，2Hz 更跟手）
 constrain_3dof: true    # 地面约束：冻结 roll/pitch/z，只优化 x/y/yaw（室外车载标配）
 filter_ground: true   # 地面过滤：删水平面点只留竖直结构（室外路面无特征，开了可能更准）
 ground_nz_thresh: 0.7   # 地面过滤阈值：法向 |nz| < 此值视为"竖直结构"保留（越大删得越少）
 filter_flat: false  # 平面过滤：本场景是大片外墙/玻璃幕墙（平面就是主要结构），关掉保留墙面更稳
 flat_curv_thresh: 0.01  # 平面过滤阈值：曲率 > 此值视为"边角特征"保留（越大删得越多）
-matcher: open3d      # 配准算法：icp（手写，默认保留）| open3d（C++ 内核，更稳）
+matcher: correlative  # 配准算法：correlative（3-DOF相关匹配，自相似场景最稳）| icp | open3d
 open3d_method: point_to_plane   # open3d 用：point_to_plane（0.13 没有 gicp，设 gicp 会自动回退）
+corr_range: 1.0        # 相关匹配平移搜索半径(m)，跟踪用
+corr_step: 0.5         # 相关匹配平移步长(m)
+corr_yaw_range: 5.0    # 相关匹配航向搜索范围(deg)，跟踪用
+corr_yaw_step: 2.5     # 相关匹配航向步长(deg)
+corr_reloc_range: 5.0   # 重定位平移搜索半径(m)：±5m 内可靠（再大又慢又不稳）
+corr_reloc_step: 1.5   # 重定位平移步长(m)
+corr_reloc_yaw_range: 15.0  # 重定位航向搜索范围(deg)
+corr_reloc_yaw_step: 7.5    # 重定位航向步长(deg)
 use_filter: true        # 卡尔曼门控：配准修正用新息马氏距离门控，避免坏观测把好位姿修坏
 local_radius: 60.0     # 局部子图半径(m)：只匹配当前位姿附近的点，杜绝大范围跳变
 motion_gate: 0.1      # IMU 运动门控(m)：一个匹配周期内 IMU 移动 < 此值就冻结修正，只信 IMU（停车不抖）
@@ -33,5 +44,18 @@ reloc_method: open3d  # 全局重定位方法：scan_context | open3d（FPFH+RAN
 global_voxel: 1.0     # 全局配准地图体素(m)：建 FPFH 特征用的地图降采样
 global_src_voxel: 0.5 # 全局配准扫描体素(m)
 global_max_corr: 1.0  # 全局配准 RANSAC 最大对应距离(m)
+
+# ---- 首帧/重定位鲁棒性（防止自相似场景单次搜索锁到 5m 外的伪极小）----
+corr_prior: 0.10        # 相关匹配先验惩罚权重（占子采样点数的比例）：离 T0 越远扣分越多
+reloc_confirm: 2        # 首帧/重定位需连续几次一致才提交（1=旧行为，立即采纳）
+reloc_consist_dist: 0.5 # 连续候选一致判据：平移差 < 此值(m)
+reloc_consist_deg: 3.0  # 连续候选一致判据：航向差 < 此值(deg)
+reloc_max_tries: 6      # 连续不一致/未命中的最大尝试次数，超过则采用最近候选（DEGRADED）
+reloc_init_margin: 0.15 # 搜索分数必须比 T0 自身高此比例，才允许改动手动/全局初值
+
+# ---- 运动门控 ----
+motion_gate_max_still: 10.0 # 静止冻结修正的最长时间(s)：超过后仍允许纠偏，避免停车永久不修正
+odom_max_dt: 0.15           # 扫描与里程的时间配对容差(s)：超时用最新里程兜底
+
 map_frame: "map"
 lio_frame: "camera_init"

@@ -78,11 +78,14 @@ class ScanContextDB(object):
         z = np.load(path)
         return cls(z["descriptors"], z["ring_keys"], z["poses"], z["yaws"])
 
-    def query(self, points, topk=10, min_dist=0.4):
+    def query(self, points, topk=10, min_dist=0.45):
         """检索一帧扫描（传感器系）的全局位姿。
 
         返回 (T_map_body 4×4, distance) 或 (None, None)。
         T_map_body 是"机体系在 map 中的位姿"（含相对航向修正）。
+
+        除了绝对距离阈值，还做"最优/次优比"门控：自相似场景里最优和次优
+        很接近时（例如 0.50 vs 0.52），说明匹配歧义，宁可判未命中也不要乱跳。
         """
         if len(self.poses) == 0:
             return None, None
@@ -91,11 +94,16 @@ class ScanContextDB(object):
         _, idxs = self.tree.query(rk, k=min(topk, len(self.poses)))
         idxs = np.atleast_1d(idxs)
         best_i, best_d, best_shift = -1, 1e9, 0
+        dists = []
         for i in idxs:
             d, shift = distance(Iq, self.descriptors[i])
+            dists.append(d)
             if d < best_d:
                 best_i, best_d, best_shift = int(i), d, shift
         if best_d > min_dist:
+            return None, best_d
+        dists.sort()
+        if len(dists) > 1 and best_d > 0.85 * dists[1] + 0.05:
             return None, best_d
         # 相对航向修正：query_yaw = candidate_yaw + Δyaw
         dyaw = yaw_offset_from_shift(best_shift)

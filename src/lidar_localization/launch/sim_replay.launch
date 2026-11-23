@@ -1,0 +1,36 @@
+<launch>
+  <arg name="map_dir" default="" doc="地图目录（含关键帧 PCD + lidar_poses.txt，必填）"/>
+  <arg name="prior_map" default="" doc="先验地图 PCD（必填；render 模式也用它）"/>
+  <arg name="max_frames" default="0" doc="最多回放帧数（0=全部）"/>
+  <arg name="step" default="2" doc="抽帧间隔"/>
+  <arg name="start_at" default="0" doc="从第 N 帧开始（跳过开头静止段）"/>
+  <arg name="init_err_xyz" default="0.3,0,0" doc="初始位姿平移误差(m)"/>
+  <arg name="init_err_yaw" default="0.0" doc="初始位姿航向误差(deg)"/>
+  <arg name="teleport_at" default="-1" doc="第 N 帧注入跳变（-1 关闭）"/>
+  <arg name="teleport_dxyz" default="2.0,0,0" doc="跳变平移(m)"/>
+  <arg name="teleport_mode" default="odom" doc="odom=只跳里程（推荐）| gt=GT+里程一起跳（压测）| none"/>
+  <arg name="scan_mode" default="keyframe" doc="keyframe=回放建图关键帧 | render=按传感器模型渲染（推荐）"/>
+  <arg name="out_csv" default="/tmp/sim_replay_ate.csv" doc="逐帧误差 CSV 输出路径"/>
+  <arg name="wait_ready" default="1" doc="1=等 /localization/ready 后再开始"/>
+  <arg name="rviz" default="true"/>
+
+  <!-- 真实回放：真实关键帧 + 真实轨迹（可选渲染扫描） -->
+  <node pkg="lidar_localization" type="simulate_replay.py" name="simulate_replay" output="screen"
+        args="--map-dir $(arg map_dir) --prior-map $(arg prior_map)
+              --max-frames $(arg max_frames) --step $(arg step) --start-at $(arg start_at)
+              --init-err-xyz $(arg init_err_xyz) --init-err-yaw $(arg init_err_yaw)
+              --teleport-at $(arg teleport_at) --teleport-dxyz $(arg teleport_dxyz)
+              --teleport-mode $(arg teleport_mode) --scan-mode $(arg scan_mode)
+              --wait-ready $(arg wait_ready) --out-csv $(arg out_csv)"/>
+
+  <!-- 定位节点 -->
+  <node pkg="lidar_localization" type="map_localizer.py" name="map_localizer" output="screen">
+    <rosparam command="load" file="$(find lidar_localization)/config/map_localizer.yaml"/>
+    <param name="prior_map" value="$(arg prior_map)"/>
+  </node>
+
+  <group if="$(arg rviz)">
+    <node pkg="rviz" type="rviz" name="rviz_loc"
+          args="-d $(find lidar_localization)/rviz/localization.rviz"/>
+  </group>
+</launch>

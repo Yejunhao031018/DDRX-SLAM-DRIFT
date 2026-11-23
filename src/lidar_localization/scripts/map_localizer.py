@@ -72,22 +72,37 @@ def voxel_downsample(points, vs):
     return points[idx]
 
 
-def estimate_features(points, k=10):
-    """返回 (法向, 曲率)。曲率 = 最小特征值/特征值之和：平面≈0，边/角/柱大。"""
+def estimate_features(points, k=10, chunk=200000):
+    """返回 (法向, 曲率)。曲率 = 最小特征值/特征值之和：平面≈0，边/角/柱大。
+
+    批量向量化：原实现逐点 `np.linalg.eigh(np.cov(...))`，58 万点地图约 13s；
+    这里把邻域堆成 (N,k,3) 一次批量求特征值，按 chunk 分块控制内存。
+    """
     from scipy.spatial import cKDTree
+    points = np.asarray(points, dtype=float)
+    n = len(points)
+    if n == 0:
+        return np.zeros((0, 3)), np.zeros(0)
+    k = min(n, max(3, int(k)))
     tree = cKDTree(points)
-    _, idx = tree.query(points, k=min(k, len(points)))
     normals = np.zeros_like(points)
-    curv = np.zeros(len(points))
-    for i in range(len(points)):
-        neigh = points[idx[i]]
-        eva, evc = np.linalg.eigh(np.cov(neigh.T))
-        n = evc[:, 0]
-        if n @ points[i] > 0:
-            n = -n
-        normals[i] = n
-        s = eva.sum()
-        curv[i] = eva[0] / s if s > 1e-12 else 0.0
+    curv = np.zeros(n)
+    for start in range(0, n, chunk):
+        end = min(start + chunk, n)
+        p = points[start:end]
+        _, idx = tree.query(p, k=k)
+        if idx.ndim == 1:
+            idx = idx[:, None]
+        neigh = points[idx]                              # (m, k, 3)
+        centered = neigh - neigh.mean(axis=1, keepdims=True)
+        cov = np.einsum("nki,nkj->nij", centered, centered) / float(k)
+        eva, evc = np.linalg.eigh(cov)                   # 升序
+        nn = evc[:, :, 0].copy()
+        flip = np.einsum("ni,ni->n", nn, p) > 0
+        nn[flip] *= -1
+        normals[start:end] = nn
+        s = eva.sum(axis=1)
+        curv[start:end] = np.where(s > 1e-12, eva[:, 0] / s, 0.0)
     return normals, curv
 
 
@@ -104,13 +119,18 @@ def rodrigues(w):
 
 
 def umeyama(src, dst):
+    """最小二乘刚体配准：求把 src 变换到 dst 的 (R,t)。
+
+    注意：H = (dst-μd)ᵀ(src-μs) = Σᵀ，正确旋转是 R = U Vᵀ；
+    旧实现写成 R = V Uᵀ（转置），在非小角度下会把粗配准转反。
+    """
     mu_s, mu_d = src.mean(0), dst.mean(0)
     H = (dst - mu_d).T @ (src - mu_s)
     U, S, Vt = np.linalg.svd(H)
-    R = Vt.T @ U.T
+    R = U @ Vt
     if np.linalg.det(R) < 0:
         Vt[-1] *= -1
-        R = Vt.T @ U.T
+        R = U @ Vt
     t = mu_d - R @ mu_s
     return R, t
 
@@ -127,9 +147,9 @@ def point_to_plane(src, map_pts, map_normals, tree, T0, max_dist=0.5, iters=30, 
         q = map_pts[idx[mask]]
         n = map_normals[idx[mask]]
         p = p[mask]
-        ps = src[mask]
-        J = np.zeros((len(ps), 6))
-        J[:, :3] = np.cross(ps, n)
+        J = np.zeros((len(p), 6))
+        # 左乘扰动 R' = exp([δ]×) R 时，∂(n·p)/∂δ = p × n（用变换后的 p，不是源点 ps）
+        J[:, :3] = np.cross(p, n)
         J[:, 3:] = n
         b = np.einsum("ij,ij->i", n, (q - p))
         try:
@@ -205,6 +225,34 @@ def project_3dof(T):
     return T_from_rt(rot_z(math.degrees(yaw_of(T))), [T[0, 3], T[1, 3], T[2, 3]])
 
 
+def _yaw_deg(T):
+    return math.degrees(yaw_of(T))
+
+
+def _cands_agree(Ts, max_dist, max_deg):
+    """一组候选位姿是否两两一致（用于首帧重定位的连续确认）。"""
+    if len(Ts) < 2:
+        return True
+    xs = np.array([T[0, 3] for T in Ts])
+    ys = np.array([T[1, 3] for T in Ts])
+    if xs.max() - xs.min() > max_dist or ys.max() - ys.min() > max_dist:
+        return False
+    yaws = np.array([_yaw_deg(T) for T in Ts])
+    ref = yaws[0]
+    diff = (yaws - ref + 180.0) % 360.0 - 180.0
+    return float(np.max(np.abs(diff))) <= max_deg
+
+
+def _median_pose(Ts):
+    """取一组位姿的中位（x/y 中位数、yaw 圆均值、z 取第一个）。"""
+    xs = np.array([T[0, 3] for T in Ts])
+    ys = np.array([T[1, 3] for T in Ts])
+    yaws = np.radians([_yaw_deg(T) for T in Ts])
+    yaw = math.degrees(float(np.angle(np.mean(np.exp(1j * yaws)))))
+    return T_from_rt(rot_z(yaw), [float(np.median(xs)), float(np.median(ys)), Ts[0][2, 3]])
+
+
+
 class PoseFilter3DOF(object):
     """3 自由度 (x, y, yaw) 卡尔曼滤波，门控配准修正。
 
@@ -234,42 +282,57 @@ class PoseFilter3DOF(object):
         return True
 
 
+def _inlier_ratio(src, tree, T, dist):
+    d, _ = tree.query(transform_pts(T, src))
+    return float((d < dist).mean())
+
+
 def coarse_align(src, map_pts, tree, T0, dist=1.0, yaw_search=None, constrain_3dof=False):
     """粗配准（点对点 Umeyama）。yaw_search=(step_deg, range_deg) 时在航向上搜索，
     解决"位置大致对、航向偏差大"的 RViz 2D Pose Estimate 重定位场景。
     constrain_3dof 时把结果投影到 (x, y, yaw)，冻结 roll/pitch/z。
-    返回 (inlier_ratio, T_coarse)。"""
+
+    关键：Umeyama 是在最近邻对应上解的，平面/自相似场景可能给出比 T0 更差的解。
+    因此每个候选都和"原始 T0/原始 yaw 候选"比内点率，只保留更好的，保证粗配准不会
+    把好的初值改坏。
+    返回 (inlier_ratio, T_coarse)。
+    """
     def _proj(T):
         return project_3dof(T) if constrain_3dof else T
-    if yaw_search is None:
-        p = transform_pts(T0, src)
-        d, idx = tree.query(p)
-        m = d < dist
-        if m.sum() < 50:
-            return 0.0, _proj(T0)
-        R, t = umeyama(src[m], map_pts[idx[m]])
-        T = _proj(T_from_rt(R, t))
-        d2, _ = tree.query(transform_pts(T, src))
-        return float((d2 < dist * 0.5).mean()), T
-    step_deg, range_deg = yaw_search
-    y0_deg = math.degrees(yaw_of(T0))
-    t0 = T0[:3, 3]
-    best = None
-    off = -range_deg
-    while off <= range_deg + 1e-9:
-        Tc = T_from_rt(rot_z(y0_deg + off), t0)
+
+    def _umeyama_T(Tc):
         p = transform_pts(Tc, src)
         d, idx = tree.query(p)
         m = d < dist
-        if m.sum() >= 50:
-            R, t = umeyama(src[m], map_pts[idx[m]])
-            T = _proj(T_from_rt(R, t))
-            d2, _ = tree.query(transform_pts(T, src))
-            inl = float((d2 < dist * 0.5).mean())
-            if best is None or inl > best[0]:
-                best = (inl, T)
-        off += step_deg
-    return best if best is not None else (0.0, _proj(T0))
+        if m.sum() < 50:
+            return None
+        R, t = umeyama(src[m], map_pts[idx[m]])
+        return _proj(T_from_rt(R, t))
+
+    # 先给 T0 自身一个基线，任何候选必须优于它才会被采纳
+    best = (_inlier_ratio(src, tree, T0, dist * 0.5), _proj(T0))
+    if yaw_search is None:
+        T = _umeyama_T(T0)
+        if T is not None:
+            s = _inlier_ratio(src, tree, T, dist * 0.5)
+            if s > best[0]:
+                best = (s, T)
+        return best
+    step_deg, range_deg = yaw_search
+    y0_deg = math.degrees(yaw_of(T0))
+    t0 = T0[:3, 3]
+    for off in _sym_axis(range_deg, step_deg):
+        Tc = T_from_rt(rot_z(y0_deg + off), t0)
+        # 原始候选（只转 yaw）也参与比较，避免 Umeyama 反而变差
+        s_raw = _inlier_ratio(src, tree, Tc, dist * 0.5)
+        if s_raw > best[0]:
+            best = (s_raw, Tc)
+        T = _umeyama_T(Tc)
+        if T is not None:
+            s = _inlier_ratio(src, tree, T, dist * 0.5)
+            if s > best[0]:
+                best = (s, T)
+    return best
 
 
 def multiscale_align(src, map_pts, map_normals, tree, T0,
@@ -278,10 +341,113 @@ def multiscale_align(src, map_pts, map_normals, tree, T0,
     inl_c, Tcoarse = coarse_align(src, map_pts, tree, T0,
                                   dist=coarse[0], yaw_search=yaw_search,
                                   constrain_3dof=constrain_3dof)
-    T, inlier, rms = point_to_plane(src, map_pts, map_normals, tree, Tcoarse,
+    dof = (2, 3, 4) if constrain_3dof else None
+    # 两级点对面：先在粗距离上收敛，再收紧。只做 fine 一级时，
+    # 若粗配准还差 ~20°，0.4m 对应门限太紧，会直接掉进错误极小。
+    T, _, _ = point_to_plane(src, map_pts, map_normals, tree, Tcoarse,
+                             max_dist=coarse[0], iters=max(10, coarse[1]), dof=dof)
+    T, inlier, rms = point_to_plane(src, map_pts, map_normals, tree, T,
+                                    max_dist=fine[0], iters=fine[1], dof=dof)
+    return T, inlier, rms
+
+
+def _sym_axis(half_range, step):
+    """对称搜索轴，保证 ±half_range 两端都覆盖。
+
+    旧实现 np.arange(-r, r+1e-9, step) 在 r 不是 step 整数倍时会漏掉 +端
+    （例如 ±5m / 1.5m 只到 +4m），搜索窗口天然偏向负方向。
+    """
+    if step <= 0:
+        return np.array([0.0])
+    n = int(math.ceil(half_range / step - 1e-9))
+    return np.arange(-n, n + 1) * float(step)
+
+
+def _score_at(src, tree, T, sigma):
+    """在给定变换下算距离场似然分（与 _corr_search 同一打分口径）。"""
+    p = transform_pts(T, src)
+    d, _ = tree.query(p, k=1)
+    return float(np.exp(-(d * d) / (sigma * sigma)).sum())
+
+
+def _corr_search(src, tree, T0, range_m, step_m, yaw_range_deg, yaw_step_deg, sigma,
+                 prior_weight=0.0):
+    best_score = -1e18
+    best_T = T0
+    best_off = (0.0, 0.0, 0.0)
+    xs = _sym_axis(range_m, step_m)
+    yaws = _sym_axis(yaw_range_deg, yaw_step_deg)
+    for dx in xs:
+        for dy in xs:
+            for dyaw in yaws:
+                T_cand = compose(T_from_rt(rot_z(dyaw), [dx, dy, 0.0]), T0)
+                p = transform_pts(T_cand, src)
+                d, _ = tree.query(p, k=1)
+                score = float(np.exp(-(d * d) / (sigma * sigma)).sum())
+                if prior_weight > 0.0:
+                    # 先验惩罚：自相似场景里，离 T0 越远越该有代价，
+                    # 避免"结构一样、位置错开"的伪极小以微弱分数胜出。
+                    score -= prior_weight * (
+                        (dx / max(range_m, 1e-9)) ** 2 +
+                        (dy / max(range_m, 1e-9)) ** 2 +
+                        0.5 * (dyaw / max(yaw_range_deg, 1e-9)) ** 2)
+                if score > best_score:
+                    best_score = score
+                    best_T = T_cand
+                    best_off = (float(dx), float(dy), float(dyaw))
+    return best_T, best_score, best_off
+
+
+def correlative_align(src, map_pts, tree, T0, range_m=1.0, step_m=0.5,
+                      yaw_range_deg=5.0, yaw_step_deg=2.5, sigma=0.5,
+                      prior_weight=0.0):
+    """3-DOF 相关匹配（Cartographer 实时相关匹配思路）：
+    在 T0 附近暴力搜索 (x, y, yaw) 窗口，用"距离场似然"打分取全局最优。
+    不做梯度下降 → 不会掉进局部极小。range 大时自动"粗到细"（大范围粗搜+局部细搜）。
+
+    返回 (T_best, best_score, score_at_T0, best_offset)。
+    第三个分数用于"搜索是否显著优于原初值"的判断，避免把好初值搜坏。
+    """
+    # 子采样到 ~400 点，控制搜索成本
+    if len(src) > 400:
+        src = src[::max(1, len(src) // 400)][:400]
+    score0 = _score_at(src, tree, T0, sigma)
+    if range_m > 8.0:
+        # 粗到细：先大范围粗搜，再局部细搜（处理大误差，同时保持速度）
+        Tcoarse, _, _ = _corr_search(src, tree, T0, range_m, max(step_m, 4.0),
+                                     yaw_range_deg, max(yaw_step_deg, 10.0), sigma,
+                                     prior_weight=prior_weight)
+        Tbest, score, off = _corr_search(src, tree, Tcoarse, min(6.0, range_m), step_m,
+                                         min(yaw_range_deg, 10.0), yaw_step_deg, sigma,
+                                         prior_weight=prior_weight)
+    else:
+        Tbest, score, off = _corr_search(src, tree, T0, range_m, step_m,
+                                         yaw_range_deg, yaw_step_deg, sigma,
+                                         prior_weight=prior_weight)
+    return Tbest, score, score0, off
+
+
+def correlative_multiscale_align(src, map_pts, map_normals, tree, T0,
+                                 corr=(1.0, 0.5), corr_yaw=(5.0, 2.5),
+                                 fine=(0.4, 30), constrain_3dof=False,
+                                 prior_weight=0.0, prefer_init=False, init_margin=0.15):
+    """相关粗配 + 点对面精配。
+
+    prefer_init=True（首帧/重定位）时：只有搜索分数比 T0 自身高出一个 margin，
+    才允许改用搜索结果；否则保留初值，避免把可信的手动/全局初值搜到伪极小。
+    """
+    Tcorr, score, score0, off = correlative_align(
+        src, map_pts, tree, T0,
+        range_m=corr[0], step_m=corr[1],
+        yaw_range_deg=corr_yaw[0], yaw_step_deg=corr_yaw[1],
+        prior_weight=prior_weight)
+    if prefer_init and score < score0 * (1.0 + init_margin):
+        Tcorr = T0
+    T, inlier, rms = point_to_plane(src, map_pts, map_normals, tree, Tcorr,
                                     max_dist=fine[0], iters=fine[1],
                                     dof=(2, 3, 4) if constrain_3dof else None)
-    return T, inlier, rms
+    return T, inlier, rms, score, score0
+
 
 
 def open3d_align(src, map_pts, map_normals, T0, max_dist=0.4, iters=50,
@@ -314,7 +480,12 @@ def open3d_multiscale_align(src, map_pts, map_normals, tree, T0,
     inl_c, Tcoarse = coarse_align(src, map_pts, tree, T0,
                                   dist=coarse[0], yaw_search=yaw_search,
                                   constrain_3dof=constrain_3dof)
-    T, inlier, rms = open3d_align(src, map_pts, map_normals, Tcoarse,
+    # 两级 ICP：先粗后细（与手写 numpy 版本一致）
+    T, _, _ = open3d_align(src, map_pts, map_normals, Tcoarse,
+                           max_dist=coarse[0], iters=max(15, coarse[1]), method=method)
+    if constrain_3dof:
+        T = project_3dof(T)
+    T, inlier, rms = open3d_align(src, map_pts, map_normals, T,
                                   max_dist=fine[0], iters=fine[1], method=method)
     if constrain_3dof:
         T = project_3dof(T)
@@ -397,6 +568,19 @@ def self_test():
     print(f"  初值 2.24 m/30° -> 平移误差 {et*100:.2f} cm，旋转误差 {er:.2f}°，"
           f"内点 {inlier*100:.1f}%，rms {rms*100:.1f} cm")
     ok = et < 0.05 and er < 1.0
+
+    # umeyama 回归：H = (dst-μd)ᵀ(src-μs) = Σᵀ，正确旋转是 U Vᵀ。
+    # 旧实现返回 Rᵀ，在非小角度下会把粗配准转反（本回归专门防这个 bug 回归）。
+    S = rng.normal(size=(300, 3))
+    R0 = rot_z(37) @ rodrigues(np.array([0.1, -0.2, 0.05]))
+    t0 = np.array([1.0, -0.5, 0.2])
+    D = (R0 @ S.T).T + t0
+    Re, te = umeyama(S, D)
+    u_rot = float(np.linalg.norm(Re - R0))
+    u_t = float(np.linalg.norm(te - t0))
+    print(f"  umeyama 回归：|R-Re|={u_rot:.2e}，|t-te|={u_t:.2e}")
+    ok = ok and u_rot < 1e-8 and u_t < 1e-8
+
     print("自检结果:", "OK" if ok else "有问题")
     return 0 if ok else 1
 
@@ -450,6 +634,29 @@ def self_test_real(path):
     ok_r = et2 < 0.20 and er2 < 4.0
     ok &= ok_r
     print("  [重定位] 结果:", "OK" if ok_r else "有问题")
+
+    # 3) correlative（当前默认算法）：小初值 + 先验惩罚
+    T_est3, inlier3, rms3, score3, score03 = correlative_multiscale_align(
+        scan, pts, nrm, tree, T0,
+        corr=(1.0, 0.5), corr_yaw=(5.0, 2.5), fine=(0.4, 30),
+        constrain_3dof=True, prior_weight=40.0, prefer_init=True)
+    et3, er3 = _report(T_est3, T_true)
+    print(f"  [correlative] 初值 0.3m/7° -> 平移 {et3*100:.2f}cm 旋转 {er3:.2f}° "
+          f"内点 {inlier3*100:.1f}% rms {rms3*100:.1f}cm score {score3:.0f}/{score03:.0f}")
+    ok_c = et3 < 0.15 and er3 < 2.0
+    ok &= ok_c
+    print("  [correlative] 结果:", "OK" if ok_c else "有问题")
+
+    # 4) 搜索网格/确认逻辑的单元回归
+    ax = _sym_axis(5.0, 1.5)
+    ok_grid = bool(ax.min() <= -5.0 and ax.max() >= 5.0)
+    Ta = T_from_rt(rot_z(0.0), [0.0, 0.0, 0.0])
+    Tb = T_from_rt(rot_z(2.0), [0.3, 0.0, 0.0])
+    Tc = T_from_rt(rot_z(0.0), [2.0, 0.0, 0.0])
+    ok_agree = _cands_agree([Ta, Tb], 0.5, 3.0) and not _cands_agree([Ta, Tc], 0.5, 3.0)
+    print(f"  [单元] 对称网格 ±{max(abs(ax.min()), abs(ax.max())):.1f}m，"
+          f"候选一致性检查 {'OK' if ok_agree else '有问题'}")
+    ok &= ok_grid and ok_agree
 
     print("自检结果:", "OK" if ok else "有问题")
     return 0 if ok else 1
@@ -512,7 +719,7 @@ def main():
                                    TransformStamped)
     from nav_msgs.msg import Odometry, Path
     from sensor_msgs.msg import PointCloud2
-    from std_msgs.msg import Header, String
+    from std_msgs.msg import Header, String, Bool
     from visualization_msgs.msg import Marker
 
     rospy.init_node("map_localizer")
@@ -544,9 +751,28 @@ def main():
     flat_curv_thresh = rospy.get_param("~flat_curv_thresh", 0.01)
     matcher = rospy.get_param("~matcher", "icp")
     open3d_method = rospy.get_param("~open3d_method", "point_to_plane")
+    corr_range = rospy.get_param("~corr_range", 1.0)
+    corr_step = rospy.get_param("~corr_step", 0.5)
+    corr_yaw_range = rospy.get_param("~corr_yaw_range", 5.0)
+    corr_yaw_step = rospy.get_param("~corr_yaw_step", 2.5)
+    corr_reloc_range = rospy.get_param("~corr_reloc_range", 5.0)
+    corr_reloc_step = rospy.get_param("~corr_reloc_step", 1.0)
+    corr_reloc_yaw_range = rospy.get_param("~corr_reloc_yaw_range", 15.0)
+    corr_reloc_yaw_step = rospy.get_param("~corr_reloc_yaw_step", 5.0)
     use_filter = rospy.get_param("~use_filter", True)
     local_radius = rospy.get_param("~local_radius", 60.0)
     motion_gate = rospy.get_param("~motion_gate", 0.1)
+    motion_gate_max_still = rospy.get_param("~motion_gate_max_still", 10.0)
+    odom_max_dt = rospy.get_param("~odom_max_dt", 0.15)
+    corr_prior = rospy.get_param("~corr_prior", 0.10)
+    reloc_confirm = int(rospy.get_param("~reloc_confirm", 2))
+    reloc_consist_dist = rospy.get_param("~reloc_consist_dist", 0.5)
+    reloc_consist_deg = rospy.get_param("~reloc_consist_deg", 3.0)
+    reloc_max_tries = int(rospy.get_param("~reloc_max_tries", 6))
+    reloc_init_margin = rospy.get_param("~reloc_init_margin", 0.15)
+    lost_reloc_enable = bool(rospy.get_param("~lost_reloc_enable", False))
+    global_reloc_enable = bool(rospy.get_param("~global_reloc_enable", True))
+    sc_min_dist = rospy.get_param("~sc_min_dist", 0.45)
     reloc_method = rospy.get_param("~reloc_method", "scan_context")
     global_voxel = rospy.get_param("~global_voxel", 1.0)
     global_src_voxel = rospy.get_param("~global_src_voxel", 0.5)
@@ -555,12 +781,13 @@ def main():
     lio_frame = rospy.get_param("~lio_frame", "camera_init")
 
     # 先把 TF 广播器建起来并立刻发一次 TF：让 "map" 帧一启动就存在，
-    # 否则 RViz（Fixed Frame=map）在加载大地图（如 map_1116_yjh4 约 20s）期间
-    # 会一直报 "No TF data"，什么都画不出来。
+    # 否则 RViz（Fixed Frame=map）在加载大地图期间会一直报 "No TF data"。
     state = {"T": t_identity(), "have": False, "first": False, "label": "INIT",
              "T_cb": None, "pending": None, "inlier": 0.0, "rms": 9e9, "lost_count": 0,
              "last_match": None, "kf": None, "z_frozen": 0.0, "path_last": None,
-             "reject_streak": 0, "match_T_cb": None, "motion": 0.0}
+             "reject_streak": 0, "match_T_cb": None, "motion": 0.0,
+             "odom_buf": [], "ready": False, "reloc_cand": [], "reloc_tries": 0,
+             "still_since": None, "score": 0.0, "score0": 0.0}
     tfb = tf2_ros.TransformBroadcaster()
 
     def send_tf(stamp):
@@ -620,17 +847,20 @@ def main():
     # 加载 Scan Context 描述子库（可选，用于首帧 / LOST 的全局重定位）
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     sc_db = None
-    if sc_db_path and os.path.exists(sc_db_path):
+    if not global_reloc_enable:
+        rospy.logwarn("[map_localizer] global_reloc_enable=false：跳过 Scan Context / FPFH 初始化，"
+                      "无初值时等 2D Pose Estimate")
+    elif sc_db_path and os.path.exists(sc_db_path):
         import scan_context as SC
         sc_db = SC.ScanContextDB.load(sc_db_path)
         rospy.loginfo("[map_localizer] 已加载 Scan Context 库（%d 帧）", len(sc_db.poses))
     else:
-        rospy.logwarn("[map_localizer] 未加载 Scan Context 库（~scan_context_db 未指定/不存在），仅用 ICP 定位")
+        rospy.logwarn("[map_localizer] 未加载 Scan Context 库（~scan_context_db 未指定/不存在）")
 
     # 全局配准（KISS-Matcher 思路）：FPFH 特征地图缓存，用于首帧/LOST 的全局重定位
     global_tgt_pcd = None
     global_tgt_fpfh = None
-    if reloc_method == "open3d":
+    if global_reloc_enable and reloc_method == "open3d":
         import open3d as o3d
         map_global = voxel_downsample(map_pts, global_voxel)
         global_tgt_pcd = o3d.geometry.PointCloud()
@@ -648,6 +878,7 @@ def main():
     pub_map = rospy.Publisher("/prior_map_cloud", PointCloud2, queue_size=1, latch=True)
     pub_path = rospy.Publisher("/localization/path", Path, queue_size=5)
     pub_marker = rospy.Publisher("/localization/vehicle_marker", Marker, queue_size=5)
+    pub_ready = rospy.Publisher("/localization/ready", Bool, queue_size=1, latch=True)
     path_msg = Path()
     path_msg.header.frame_id = map_frame
     # 先验地图一次性（锁存）发布给 RViz：显示用更粗体素，减少遮挡、加快渲染
@@ -676,31 +907,52 @@ def main():
                       msg.pose.pose.position.z])
         state["pending"] = T_from_rt(R, t)
         state["have"] = True
-        state["first"] = True   # 下一帧扫描：全量跳变 + yaw 搜索（重定位）
+        state["first"] = True   # 下一帧扫描：重定位窗口 + 先验惩罚 + 连续确认
+        state["reloc_cand"] = []
+        state["reloc_tries"] = 0
+        state["label"] = "RELOC" if reloc_confirm > 1 else "TRACKING"
         _try_apply_init()
         send_tf(rospy.Time.now())   # 给完初始位姿立刻更新 TF，RViz 立即看到
-        rospy.loginfo("[map_localizer] 收到初始位姿 -> TRACKING（下一帧 yaw 搜索重定位）")
+        rospy.loginfo("[map_localizer] 收到初始位姿 -> %s（下一帧重定位，确认 %d 次）",
+                      state["label"], max(1, reloc_confirm))
 
     def on_odom(msg):
         R = quat_to_R(msg.pose.pose.orientation)
         t = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y,
                       msg.pose.pose.position.z])
-        state["T_cb"] = T_from_rt(R, t)
+        T = T_from_rt(R, t)
+        state["T_cb"] = T
+        buf = state["odom_buf"]
+        buf.append((msg.header.stamp.to_sec(), T))
+        if len(buf) > 200:
+            del buf[:len(buf) - 200]
         _try_apply_init()
 
-    def try_scan_context(pts):
+    def lookup_odom(stamp):
+        """取与扫描同一时刻的里程（避免 on_scan 用"最新"odom 导致输出滞后一帧）。"""
+        buf = state["odom_buf"]
+        if not buf:
+            return state["T_cb"]
+        ts = stamp.to_sec()
+        recent = buf[-20:]
+        best = min(recent, key=lambda b: abs(b[0] - ts))
+        if abs(best[0] - ts) <= odom_max_dt:
+            return best[1]
+        return buf[-1][1]
+
+    def try_scan_context(pts, T_cb):
         """用 Scan Context 全局检索当前扫描的粗位姿，命中则更新 state["T"]。"""
-        if sc_db is None or state["T_cb"] is None:
+        if sc_db is None or T_cb is None:
             return False
-        scan_sensor = transform_pts(t_inverse(state["T_cb"]), pts)
-        T_map_body_est, sc_dist = sc_db.query(scan_sensor, topk=10, min_dist=0.6)
+        scan_sensor = transform_pts(t_inverse(T_cb), pts)
+        T_map_body_est, sc_dist = sc_db.query(scan_sensor, topk=10, min_dist=sc_min_dist)
         if T_map_body_est is not None:
-            state["T"] = compose(T_map_body_est, t_inverse(state["T_cb"]))
+            state["T"] = compose(T_map_body_est, t_inverse(T_cb))
             rospy.loginfo("[map_localizer] Scan Context 命中 dist=%.3f", sc_dist)
             return True
         rospy.logwarn_throttle(3.0,
-            "[map_localizer] Scan Context 未命中 dist=%.3f（阈值 0.6，扫描 %d 点）",
-            sc_dist, len(pts))
+            "[map_localizer] Scan Context 未命中 dist=%.3f（阈值 %.2f，扫描 %d 点）",
+            sc_dist, sc_min_dist, len(pts))
         return False
 
     def try_global_reloc(pts):
@@ -716,10 +968,12 @@ def main():
             return True
         return False
 
-    def try_reloc(pts):
+    def try_reloc(pts, T_cb):
+        if not global_reloc_enable:
+            return False
         if reloc_method == "open3d":
             return try_global_reloc(pts)
-        return try_scan_context(pts)
+        return try_scan_context(pts, T_cb)
 
     def on_scan(msg):
         if state["pending"] is not None:
@@ -733,11 +987,15 @@ def main():
         pts = voxel_downsample(pts, scan_voxel)   # 扫描也降采样，控制计算量
         if len(pts) < 100:
             return
+        T_cb = lookup_odom(msg.header.stamp)
         pts_full = pts   # Scan Context 用完整降采样扫描（描述子对密度敏感，别子采样）
         # 没有初始位姿：先试全局重定位（Scan Context 或 FPFH+RANSAC，无需手动 2D Pose）
         if not state["have"]:
-            if state["T_cb"] is None:
+            if T_cb is None:
                 rospy.logwarn_throttle(3.0, "[map_localizer] 等 LIO 里程（准备全局重定位）...")
+                return
+            if not global_reloc_enable:
+                rospy.logwarn_throttle(3.0, "[map_localizer] 全局重定位已关闭，等 2D Pose Estimate 给初值")
                 return
             if reloc_method == "scan_context" and sc_db is None:
                 rospy.logwarn_throttle(3.0, "[map_localizer] 无 Scan Context 库，等 2D Pose Estimate 给初值")
@@ -745,33 +1003,27 @@ def main():
             if reloc_method == "open3d" and global_tgt_fpfh is None:
                 rospy.logwarn_throttle(3.0, "[map_localizer] 全局配准未就绪，等 2D Pose Estimate 给初值")
                 return
-            if try_reloc(pts_full):
+            if try_reloc(pts_full, T_cb):
                 state["have"] = True
                 state["first"] = True
-                state["label"] = "TRACKING"
+                state["reloc_cand"] = []
+                state["reloc_tries"] = 0
+                state["label"] = "RELOC" if reloc_confirm > 1 else "TRACKING"
                 send_tf(rospy.Time.now())
                 rospy.loginfo("[map_localizer] 全局重定位成功，无需手动 2D Pose")
             else:
                 rospy.logwarn_throttle(3.0, "[map_localizer] 全局重定位未命中，等 2D Pose Estimate 给初值")
                 return
-        # ICP 用全部点（去掉随机子采样：每帧抽的点不同会导致结果抖动，尤其停车时）
-        if len(pts) > 10000:                        # 极端大扫描才截断，固定截断避免随机性
-            pts = pts[:10000]
         # 降频解耦：LIO 以 10Hz 连续提供位姿（主输出），地图配准只按 match_hz 做
         # 慢速纠偏——机器狗同款架构，延迟从此只取决于 LIO 而不是配准
         now = msg.header.stamp.to_sec()
         if state["last_match"] is None or now - state["last_match"] >= 1.0 / match_hz:
             state["last_match"] = now
-            # 连续 LOST 超阈值 + IMU 在动：才做全局重定位找回（静止时不跳，只信 IMU）
-            if state["lost_count"] >= lost_sc_thresh and state["motion"] >= motion_gate:
-                if try_reloc(pts_full):
-                    state["lost_count"] = 0
-                    state["first"] = True   # 让下一轮 ICP 全量采纳
             # 局部子图匹配（核心）：只取当前预测位姿附近 local_radius 内的全局点做配准，
             # 从根本上杜绝"大范围长距离跳变"——配准只能在附近做微调。
             local_pts, local_normals, local_tree = map_pts, map_normals, tree
-            if state["T_cb"] is not None:
-                pose_pred = compose(state["T"], state["T_cb"])
+            if T_cb is not None:
+                pose_pred = compose(state["T"], T_cb)
                 lidx = tree.query_ball_point(pose_pred[:3, 3], local_radius)
                 if len(lidx) >= 200:
                     local_pts = map_pts[lidx]
@@ -779,23 +1031,61 @@ def main():
                     local_tree = cKDTree(local_pts)
                 # 本匹配周期内的 IMU 运动量（用于门控修正：几乎没动就冻结修正，只信 IMU）
                 if state["match_T_cb"] is not None:
-                    d = t_inverse(state["match_T_cb"]) @ state["T_cb"]
+                    d = t_inverse(state["match_T_cb"]) @ T_cb
                     state["motion"] = np.linalg.norm(d[:3, 3])
                 else:
                     state["motion"] = 1e9
-                state["match_T_cb"] = state["T_cb"]
+                state["match_T_cb"] = T_cb
+            # 连续 LOST 超阈值 + IMU 在动：才做全局重定位找回（静止时不跳，只信 IMU）
+            # 用 lost_reloc_enable 显式开关，不再靠 lost_sc_thresh=99999 这种魔数
+            if lost_reloc_enable and state["lost_count"] >= lost_sc_thresh \
+                    and state["motion"] >= motion_gate:
+                if try_reloc(pts_full, T_cb):
+                    state["lost_count"] = 0
+                    state["first"] = True   # 让下一轮走"重定位确认"
+                    state["reloc_cand"] = []
+                    state["reloc_tries"] = 0
+            # 扫描地面过滤：只在配准周期做。原来放在 10Hz 的 on_scan 里，
+            # 3.3k 点 estimate_features 约 0.076s/帧，占掉大半个核。
+            pts_match = pts
+            if filter_ground and len(pts) > 50:
+                sn, _ = estimate_features(pts, k=min(norm_k, len(pts) - 1))
+                pts_match = pts[np.abs(sn[:, 2]) < ground_nz_thresh]
+                if len(pts_match) < 50:
+                    pts_match = pts
+            if len(pts_match) > 10000:                  # 极端大扫描才截断，固定截断避免随机性
+                pts_match = pts_match[:10000]
+            # 先验惩罚权重按"等效点数"给：score 是对 ≤400 个点求和，别用绝对值写死
+            prior_weight = corr_prior * min(len(pts_match), 400)
+            score = score0 = 0.0
             try:
                 # yaw 搜索只在首帧/重定位时做（初值可能差），跟踪阶段关掉避免抖动
                 yaw_search = (yaw_search_step, yaw_search_range) if state["first"] else None
-                if matcher == "open3d":
+                if matcher == "correlative":
+                    # 首帧/重定位用大窗口全局搜（能纠正手动改的几米误差），跟踪用小窗口
+                    if state["first"]:
+                        cr, cs = corr_reloc_range, corr_reloc_step
+                        cyr, cys = corr_reloc_yaw_range, corr_reloc_yaw_step
+                    else:
+                        cr, cs = corr_range, corr_step
+                        cyr, cys = corr_yaw_range, corr_yaw_step
+                    T_new, inlier, rms, score, score0 = correlative_multiscale_align(
+                        pts_match, local_pts, local_normals, local_tree, state["T"],
+                        corr=(cr, cs), corr_yaw=(cyr, cys),
+                        fine=(fine_dist, 30), constrain_3dof=constrain_3dof,
+                        prior_weight=prior_weight,
+                        prefer_init=state["first"],
+                        init_margin=reloc_init_margin)
+                    state["score"], state["score0"] = score, score0
+                elif matcher == "open3d":
                     T_new, inlier, rms = open3d_multiscale_align(
-                        pts, local_pts, local_normals, local_tree, state["T"],
+                        pts_match, local_pts, local_normals, local_tree, state["T"],
                         coarse=(coarse_dist, 15), fine=(fine_dist, 50),
                         yaw_search=yaw_search,
                         constrain_3dof=constrain_3dof, method=open3d_method)
                 else:
                     T_new, inlier, rms = multiscale_align(
-                        pts, local_pts, local_normals, local_tree, state["T"],
+                        pts_match, local_pts, local_normals, local_tree, state["T"],
                         coarse=(coarse_dist, 15), fine=(fine_dist, 30),
                         yaw_search=yaw_search,
                         constrain_3dof=constrain_3dof)
@@ -806,19 +1096,72 @@ def main():
             if inlier < lost_inlier or rms > max_rms:
                 state["label"] = "LOST"
                 state["lost_count"] += 1
+                if state["first"]:
+                    # 重定位阶段没配好：继续等，不要盲信一个坏结果
+                    state["reloc_tries"] += 1
+                    if state["reloc_tries"] >= max(1, reloc_max_tries):
+                        state["reloc_tries"] = 0
+                        state["reloc_cand"] = []
+                        rospy.logwarn_throttle(3.0,
+                            "[map_localizer] 重定位连续 %d 次未命中（inlier %.2f），继续等待",
+                            max(1, reloc_max_tries), inlier)
             elif state["first"]:
-                state["T"] = T_new          # 重定位首帧：全量采纳 ICP/Scan Context 结果
-                state["z_frozen"] = T_new[2, 3]
-                if use_filter:
-                    state["kf"] = PoseFilter3DOF(
-                        [T_new[0, 3], T_new[1, 3], math.degrees(yaw_of(T_new))])
-                state["first"] = False
-                state["lost_count"] = 0
-                state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
-                    else "DEGRADED"
+                # 首帧/重定位不无条件采纳：要求连续 reloc_confirm 次一致，再取中位提交。
+                # 自相似场景里单次搜索可能以微弱优势锁到 5m 外的伪极小（实测发生过）。
+                cand = state["reloc_cand"]
+                cand.append(T_new)
+                if len(cand) > max(1, reloc_confirm):
+                    cand.pop(0)
+                need = max(1, reloc_confirm)
+                if len(cand) >= need and _cands_agree(cand, reloc_consist_dist, reloc_consist_deg):
+                    T_commit = _median_pose(cand) if len(cand) > 1 else T_new
+                    state["T"] = T_commit
+                    state["z_frozen"] = T_commit[2, 3]
+                    if use_filter:
+                        state["kf"] = PoseFilter3DOF(
+                            [T_commit[0, 3], T_commit[1, 3], math.degrees(yaw_of(T_commit))])
+                    state["first"] = False
+                    state["lost_count"] = 0
+                    state["reloc_tries"] = 0
+                    state["reloc_cand"] = []
+                    state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
+                        else "DEGRADED"
+                    rospy.loginfo("[map_localizer] 重定位确认 %d/%d -> %s（inlier %.2f, rms %.3f）",
+                                  len(cand), need, state["label"], inlier, rms)
+                else:
+                    state["reloc_tries"] += 1
+                    state["label"] = "RELOC"
+                    rospy.loginfo_throttle(1.0,
+                        "[map_localizer] 重定位确认中 %d/%d（候选 T=(%.1f,%.1f)）",
+                        len(cand), need, T_new[0, 3], T_new[1, 3])
+                    if state["reloc_tries"] >= max(1, reloc_max_tries) and cand:
+                        # 兜底：一直不一致时，用最近一次候选，避免永远卡在 RELOC
+                        T_commit = cand[-1]
+                        state["T"] = T_commit
+                        state["z_frozen"] = T_commit[2, 3]
+                        if use_filter:
+                            state["kf"] = PoseFilter3DOF(
+                                [T_commit[0, 3], T_commit[1, 3], math.degrees(yaw_of(T_commit))])
+                        state["first"] = False
+                        state["lost_count"] = 0
+                        state["reloc_tries"] = 0
+                        state["reloc_cand"] = []
+                        state["label"] = "DEGRADED"
+                        rospy.logwarn_throttle(2.0,
+                            "[map_localizer] 重定位候选始终不一致（%d 次），采用最近一次，标记 DEGRADED",
+                            max(1, reloc_max_tries))
             elif use_filter:
-                # IMU 运动门控：几乎没动时冻结修正（只信 IMU），车辆静止则位姿静止不动
-                if state["motion"] < motion_gate:
+                # IMU 运动门控：几乎没动时冻结修正（只信 IMU），车辆静止则位姿静止不动。
+                # 但加时间上限：长时间静止后仍允许纠偏，避免"停着不动 → 永远不修正"。
+                still = state["motion"] < motion_gate
+                if still:
+                    if state["still_since"] is None:
+                        state["still_since"] = now
+                    still_long = (now - state["still_since"]) >= motion_gate_max_still
+                else:
+                    state["still_since"] = None
+                    still_long = False
+                if still and not still_long:
                     state["lost_count"] = 0
                     state["reject_streak"] = 0
                     state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
@@ -826,8 +1169,13 @@ def main():
                     rospy.loginfo_throttle(2.0,
                         "[map_localizer] IMU 静止（motion %.3f m）→ 冻结修正，位姿不动", state["motion"])
                 else:
-                    rospy.loginfo_throttle(2.0,
-                        "[map_localizer] IMU 运动（motion %.3f m）→ 配准微调", state["motion"])
+                    if still_long:
+                        rospy.loginfo_throttle(2.0,
+                            "[map_localizer] 静止已超 %.0fs（motion %.3f m）→ 仍允许纠偏",
+                            motion_gate_max_still, state["motion"])
+                    else:
+                        rospy.loginfo_throttle(2.0,
+                            "[map_localizer] IMU 运动（motion %.3f m）→ 配准微调", state["motion"])
                     # 卡尔曼门控：配准修正与当前估计"新息马氏距离"过大就拒绝，
                     # 避免坏观测把好位姿修坏；马氏距离持续大 = 已坏，触发重定位。
                     r_trans = max(rms, 0.05) ** 2
@@ -842,17 +1190,18 @@ def main():
                             else "DEGRADED"
                     else:
                         state["reject_streak"] += 1
-                        if state["reject_streak"] >= 5:
-                            # 连续拒 5 次 = 位姿已冻结、车已开走 → 强制重定位，避免死锁
-                            state["T"] = T_new
-                            state["z_frozen"] = T_new[2, 3]
-                            state["kf"] = PoseFilter3DOF(
-                                [T_new[0, 3], T_new[1, 3], math.degrees(yaw_of(T_new))])
+                        if state["reject_streak"] >= 3:
+                            # 连续门控拒绝 = 观测和当前 T 差太远（可能是 LIO 世界系跳了、
+                            # 车被搬走、或初值坏了）。不要用 ±1m 跟踪窗口硬采纳；
+                            # 切到重定位窗口（±5m）+ 连续确认，才可能真正纠回来。
+                            state["first"] = True
+                            state["reloc_cand"] = []
+                            state["reloc_tries"] = 0
                             state["reject_streak"] = 0
-                            state["lost_count"] = 0
-                            state["label"] = "DEGRADED"
+                            state["label"] = "RELOC"
                             rospy.logwarn_throttle(2.0,
-                                "[map_localizer] 连续门控拒绝 5 次 → 强制重定位（防冻结死锁）")
+                                "[map_localizer] 连续 3 次门控拒绝 → 切重定位窗口（±%.1fm）重试",
+                                corr_reloc_range)
                         else:
                             state["label"] = "LOST"
                             state["lost_count"] += 1
@@ -874,16 +1223,17 @@ def main():
                     state["lost_count"] = 0
                     state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
                         else "DEGRADED"
-        publish(msg.header.stamp, pts)
+        publish(msg.header.stamp, pts, T_cb)
 
-    def publish(stamp, scan_pts):
+    def publish(stamp, scan_pts, T_cb=None):
         send_tf(stamp)
         T = state["T"]
+        T_cb_use = T_cb if T_cb is not None else state["T_cb"]
 
         ps = PoseWithCovarianceStamped()
         ps.header.stamp = stamp
         ps.header.frame_id = map_frame
-        T_body = compose(T, state["T_cb"]) if state["T_cb"] is not None else T
+        T_body = compose(T, T_cb_use) if T_cb_use is not None else T
         ps.pose.pose.position = Point(T_body[0, 3], T_body[1, 3], T_body[2, 3])
         ps.pose.pose.orientation = R_to_quat_msg(T_body[:3, :3])
         ps.pose.covariance = _diag_cov(state["rms"], state["inlier"])
@@ -931,18 +1281,28 @@ def main():
         aligned = transform_pts(T, scan_pts)
         pub_aligned.publish(pc2.create_cloud_xyz32(
             Header(stamp=stamp, frame_id=map_frame), aligned.astype(np.float32)))
+        rospy.loginfo_throttle(3.0, "[map_localizer] 发布扫描 %d 点 @ map(%.1f,%.1f)",
+                               len(aligned), T[0, 3], T[1, 3])
         pub_status.publish(String(json.dumps(
-            {"state": state["label"], "inlier": round(state["inlier"], 3),
-             "rms": round(state["rms"], 3)})))
-        T_pos = compose(state["T"], state["T_cb"]) if state["T_cb"] is not None else state["T"]
+            {"state": state["label"], "ready": bool(state["ready"]),
+             "inlier": round(state["inlier"], 3), "rms": round(state["rms"], 3),
+             "motion": round(state["motion"], 2), "lost": state["lost_count"],
+             "score": round(state["score"], 1), "score0": round(state["score0"], 1)})))
+        T_pos = compose(state["T"], T_cb_use) if T_cb_use is not None else state["T"]
         rospy.loginfo_throttle(1.0, "[map_localizer] %s (inlier %.2f, rms %.3f m) @ map(%.1f,%.1f)",
                                state["label"], state["inlier"], state["rms"], T_pos[0, 3], T_pos[1, 3])
 
     rospy.Subscriber("/initialpose", PoseWithCovarianceStamped, on_init)
     rospy.Subscriber(odom_topic, Odometry, on_odom)
     rospy.Subscriber(scan_topic, PointCloud2, on_scan)
-    rospy.loginfo("[map_localizer] 就绪：scan=%s odom=%s map=%s voxel=%.2f alpha=%.2f",
-                  scan_topic, odom_topic, map_frame, voxel, alpha)
+    # 地图/法向/KD-tree/FPFH 全部就绪后再发 latched ready：回放脚本靠它做握手，
+    # 避免"回放已经开始 16s、定位节点还在加载地图"的启动竞态（会丢前 80 帧）。
+    state["ready"] = True
+    pub_ready.publish(Bool(data=True))
+    rospy.loginfo("[map_localizer] 就绪：scan=%s odom=%s map=%s voxel=%.2f alpha=%.2f "
+                  "lost_reloc=%s global_reloc=%s reloc_confirm=%d",
+                  scan_topic, odom_topic, map_frame, voxel, alpha,
+                  lost_reloc_enable, global_reloc_enable, max(1, reloc_confirm))
     rospy.spin()
 
 
