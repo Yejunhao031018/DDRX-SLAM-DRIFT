@@ -4,10 +4,11 @@
 #
 # 用法：
 #   bash scripts/repro_localization.sh              # 跑 baseline + render + jump（约 4 分钟）
-#   bash scripts/repro_localization.sh baseline     # 只跑某一个：baseline|render|jump|moving|smoke
+#   bash scripts/repro_localization.sh loop         # 走完整闭环（约 2 分钟）
+#   bash scripts/repro_localization.sh baseline     # 只跑某一个：baseline|render|jump|moving|loop|smoke
 #
 # 说明：
-#   * 固定使用独立 ROS master 端口（默认 11399），不会干扰你已有的 roscore；
+#   * 使用独立 ROS master 端口（默认随机空闲端口），不会干扰你已有的 roscore；
 #     脚本结束时只关闭自己起的 master。
 #   * 每个用例的完整日志和逐帧 CSV 落在 logs/repro_<时间>/ 下。
 #   * exit=124 是 timeout 正常杀掉 roslaunch（定位节点会一直 spin），结果已经打印。
@@ -23,7 +24,7 @@ cd "$WS" || exit 1
 MAP_DIR="${MAP_DIR:-$WS/map/map_1119_yjh_v4}"
 PRIOR="${PRIOR:-$MAP_DIR/all_downsampled_points.pcd}"
 CASE="${1:-all}"
-MASTER_PORT="${MASTER_PORT:-11399}"
+MASTER_PORT="${MASTER_PORT:-$((11400 + RANDOM % 200))}"
 OUT="$WS/logs/repro_$(date +%m%d_%H%M%S)"
 mkdir -p "$OUT"
 
@@ -104,9 +105,10 @@ case "$CASE" in
   render)   run_case render   120 scan_mode:=render start_at:=80 max_frames:=100 ;;
   jump)     run_case jump     150 max_frames:=300 teleport_at:=150 teleport_dxyz:=5,0,0 teleport_mode:=odom ;;
   moving)   run_case moving   120 start_at:=150 max_frames:=100 ;;
+  loop)     run_case loop     220 max_frames:=0 hz:=10 start_at:=80 ;;
   smoke)    run_case smoke     80 max_frames:=40 start_at:=80 ;;
   *)
-    echo "未知用例: $CASE（baseline|render|jump|moving|smoke|all）" >&2
+    echo "未知用例: $CASE（baseline|render|jump|moving|loop|smoke|all）" >&2
     exit 2
     ;;
 esac

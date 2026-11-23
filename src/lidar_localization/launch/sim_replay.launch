@@ -4,6 +4,7 @@
   <arg name="max_frames" default="0" doc="最多回放帧数（0=全部）"/>
   <arg name="step" default="2" doc="抽帧间隔"/>
   <arg name="start_at" default="0" doc="从第 N 帧开始（跳过开头静止段）"/>
+  <arg name="hz" default="5.0" doc="播放频率(Hz)；10=约2倍速走完整圈"/>
   <arg name="init_err_xyz" default="0.3,0,0" doc="初始位姿平移误差(m)"/>
   <arg name="init_err_yaw" default="0.0" doc="初始位姿航向误差(deg)"/>
   <arg name="teleport_at" default="-1" doc="第 N 帧注入跳变（-1 关闭）"/>
@@ -18,6 +19,7 @@
   <node pkg="lidar_localization" type="simulate_replay.py" name="simulate_replay" output="screen"
         args="--map-dir $(arg map_dir) --prior-map $(arg prior_map)
               --max-frames $(arg max_frames) --step $(arg step) --start-at $(arg start_at)
+              --hz $(arg hz)
               --init-err-xyz $(arg init_err_xyz) --init-err-yaw $(arg init_err_yaw)
               --teleport-at $(arg teleport_at) --teleport-dxyz $(arg teleport_dxyz)
               --teleport-mode $(arg teleport_mode) --scan-mode $(arg scan_mode)
