@@ -74,8 +74,8 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz/Orbit
-      Distance: 60
-      Focal Point: {X: 0, Y: 0, Z: 2}
-      Pitch: 0.7
-      Target Frame: <Fixed Frame>
+      Distance: 35
+      Focal Point: {X: 0, Y: 0, Z: 0}
+      Pitch: 0.55
+      Target Frame: aft_mapped
       Yaw: 0.6

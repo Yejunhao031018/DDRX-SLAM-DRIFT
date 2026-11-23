@@ -162,13 +162,15 @@ def main():
     args, _ = ap.parse_known_args()
 
     import rospy
-    from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+    import tf2_ros
+    from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
     from nav_msgs.msg import Odometry, Path
     from sensor_msgs.msg import PointCloud2
     from std_msgs.msg import Header, Bool
     import sensor_msgs.point_cloud2 as pc2
 
     rospy.init_node("simulate_replay")
+    tfb = tf2_ros.TransformBroadcaster()
     if not args.map_dir or not os.path.isdir(args.map_dir):
         rospy.logerr("[simulate_replay] 缺 --map-dir")
         return 1
@@ -298,6 +300,17 @@ def main():
         od.pose.pose.position.z = T_cb[2, 3]
         od.pose.pose.orientation = M.R_to_quat_msg(T_cb[:3, :3])
         pub_odom.publish(od)
+
+        # 补上 LIO 本该发的 camera_init -> aft_mapped，RViz 才能显示车体系/跟随视角
+        ts = TransformStamped()
+        ts.header.stamp = now
+        ts.header.frame_id = "camera_init"
+        ts.child_frame_id = "aft_mapped"
+        ts.transform.translation.x = T_cb[0, 3]
+        ts.transform.translation.y = T_cb[1, 3]
+        ts.transform.translation.z = T_cb[2, 3]
+        ts.transform.rotation = M.R_to_quat_msg(T_cb[:3, :3])
+        tfb.sendTransform(ts)
 
         if len(scan_cam) > 0:
             pub_scan.publish(pc2.create_cloud_xyz32(
