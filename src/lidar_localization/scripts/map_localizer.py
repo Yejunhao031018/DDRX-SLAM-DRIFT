@@ -252,6 +252,96 @@ def _median_pose(Ts):
     return T_from_rt(rot_z(yaw), [float(np.median(xs)), float(np.median(ys)), Ts[0][2, 3]])
 
 
+class GroundGrid(object):
+    """地图地面高度网格：按 (x,y) 查局部地面 z。
+
+    用途：把输出 z 锁在 "局部地面 z + 雷达对地高度"，而不是冻结在初始值。
+    地图里水平法向(|nz|>=nz_thresh)的点视为地面/屋顶；每个格子取低分位 z
+    （避开屋顶和低噪点）；查询时格子为空就向邻域扩，最后回退到全局中位。
+
+    v4 地图：地面峰值约 -1.27m，起点传感器 z≈0 → 雷达对地高度自动约 1.27m；
+    轨迹 z 从 0 爬到 5.43m（路线有起伏），所以 z 必须跟着地面走，不能冻结。
+    """
+
+    def __init__(self, pts, normals, res=1.0, nz=0.7, percentile=5.0, margin=5.0):
+        self.res = float(max(res, 0.1))
+        mask = np.abs(normals[:, 2]) >= nz
+        g = pts[mask]
+        x0 = float(pts[:, 0].min() - margin)
+        y0 = float(pts[:, 1].min() - margin)
+        x1 = float(pts[:, 0].max() + margin)
+        y1 = float(pts[:, 1].max() + margin)
+        self.x0, self.y0 = x0, y0
+        self.nx = int(math.ceil((x1 - x0) / self.res)) + 1
+        self.ny = int(math.ceil((y1 - y0) / self.res)) + 1
+        grid = np.full((self.nx, self.ny), np.nan)
+        if len(g) >= 3:
+            ix = np.floor((g[:, 0] - x0) / self.res).astype(np.int64)
+            iy = np.floor((g[:, 1] - y0) / self.res).astype(np.int64)
+            ok = (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
+            ix, iy, gz = ix[ok], iy[ok], g[ok, 2]
+            keys = ix * self.ny + iy
+            order = np.argsort(keys, kind="mergesort")
+            ks, zs = keys[order], gz[order]
+            uniq, start, counts = np.unique(ks, return_index=True, return_counts=True)
+            for k, s, c in zip(uniq, start, counts):
+                if c >= 3:
+                    grid[int(k) // self.ny, int(k) % self.ny] = np.percentile(
+                        zs[s:s + c], percentile)
+        self.grid = grid
+        finite = grid[np.isfinite(grid)]
+        self.default = float(np.median(finite)) if len(finite) else 0.0
+        self.z_low = float(np.percentile(finite, 2)) if len(finite) else 0.0
+
+    def z_at(self, x, y, max_rad=4):
+        ix = int(math.floor((x - self.x0) / self.res))
+        iy = int(math.floor((y - self.y0) / self.res))
+        for rad in (0, 1, 2, max_rad):
+            xa, xb = max(0, ix - rad), min(self.nx, ix + rad + 1)
+            ya, yb = max(0, iy - rad), min(self.ny, iy + rad + 1)
+            if xa >= xb or ya >= yb:
+                continue
+            sub = self.grid[xa:xb, ya:yb]
+            vals = sub[np.isfinite(sub)]
+            if len(vals):
+                return float(np.median(vals))
+        return self.default
+
+
+def _lock_T_z(T, T_cb, ground, sensor_height):
+    """ground 模式：T_z = 局部地面 z + 雷达高度 - T_cb.z，机体系 z = 地面 + 高度。"""
+    if ground is None or T_cb is None:
+        return T
+    body = compose(T, T_cb)
+    gz = ground.z_at(body[0, 3], body[1, 3])
+    T = T.copy()
+    T[2, 3] = gz + sensor_height - T_cb[2, 3]
+    return T
+
+
+def _apply_z(T, T_cb, z_frozen, ground, sensor_height, z_mode, map_sensor_z):
+    """按 z_mode 设置 T_map_camera_init 的 z。
+
+    anchor（默认）：只定一次 T_z（首次初始化时 = map_sensor_z - T_cb.z），
+        之后跟踪/重定位都保持这个 T_z；2D Pose 的 z 永远不参与。
+        机体系 z = map_sensor_z + (T_cb.z - T_cb.z_init)，随 LIO 的 z 走。
+    ground：T_z = 局部地面 z + 雷达对地高度 - T_cb.z（随地形起伏，依赖地图地面质量）。
+    返回 (T, z_frozen)。
+    """
+    if z_mode == "ground":
+        T2 = _lock_T_z(T, T_cb, ground, sensor_height)
+        return T2, float(T2[2, 3])
+    # anchor
+    if z_frozen is None and T_cb is not None:
+        z_frozen = float(map_sensor_z - T_cb[2, 3])
+    if z_frozen is not None:
+        T = T.copy()
+        T[2, 3] = float(z_frozen)
+    return T, z_frozen
+
+
+
+
 
 class PoseFilter3DOF(object):
     """3 自由度 (x, y, yaw) 卡尔曼滤波，门控配准修正。
@@ -745,6 +835,10 @@ def main():
     lost_sc_thresh = rospy.get_param("~lost_sc_thresh", 10)
     match_hz = rospy.get_param("~match_hz", 1.0)
     constrain_3dof = rospy.get_param("~constrain_3dof", True)
+    z_mode = str(rospy.get_param("~z_mode", "anchor"))
+    map_sensor_z = float(rospy.get_param("~map_sensor_z", 0.0))
+    sensor_height = float(rospy.get_param("~sensor_height", 0.0))
+    ground_grid_res = float(rospy.get_param("~ground_grid_res", 1.0))
     filter_ground = rospy.get_param("~filter_ground", False)
     ground_nz_thresh = rospy.get_param("~ground_nz_thresh", 0.7)
     filter_flat = rospy.get_param("~filter_flat", False)
@@ -784,7 +878,7 @@ def main():
     # 否则 RViz（Fixed Frame=map）在加载大地图期间会一直报 "No TF data"。
     state = {"T": t_identity(), "have": False, "first": False, "label": "INIT",
              "T_cb": None, "pending": None, "inlier": 0.0, "rms": 9e9, "lost_count": 0,
-             "last_match": None, "kf": None, "z_frozen": 0.0, "path_last": None,
+             "last_match": None, "kf": None, "z_frozen": None, "path_last": None,
              "reject_streak": 0, "match_T_cb": None, "motion": 0.0,
              "odom_buf": [], "ready": False, "reloc_cand": [], "reloc_tries": 0,
              "still_since": None, "score": 0.0, "score0": 0.0}
@@ -823,6 +917,20 @@ def main():
     tree = cKDTree(map_pts)
     map_normals, map_curv = estimate_features(map_pts, k=norm_k)
     rospy.loginfo("[map_localizer] KD-tree + 法向就绪")
+
+    # z 策略（必须在 filter_ground 删地面点之前决定是否建地面网格）
+    ground_grid = None
+    if z_mode == "ground":
+        ground_grid = GroundGrid(map_pts, map_normals, res=ground_grid_res,
+                                 nz=ground_nz_thresh)
+        if sensor_height <= 0.0:
+            # 用地面网格的低分位（最底层的道路）反推雷达高度；起点格子可能是结构物，不用 (0,0)
+            sensor_height = -ground_grid.z_low
+        rospy.loginfo("[map_localizer] z 模式 ground：雷达对地高度 %.2f m（地面低分位 %.2f m，"
+                      "栅格 %.1f m）", sensor_height, ground_grid.z_low, ground_grid_res)
+    else:
+        rospy.loginfo("[map_localizer] z 模式 anchor：首次初始化定住 T_z=%.2f - T_cb.z，"
+                      "之后跟踪/重定位保持同一高度偏置（2D Pose 的 z 不参与）", map_sensor_z)
 
     # 可选：地面过滤（删水平面点，只留竖直结构）。室外路面是无特征大平面，
     # 对 x/y/yaw 无贡献，删掉让配准更"干净"。注意：不解决自相似（那是竖直结构重复）。
@@ -894,10 +1002,16 @@ def main():
         if state["pending"] is not None and state["T_cb"] is not None:
             state["T"] = compose(state["pending"], t_inverse(state["T_cb"]))
             if constrain_3dof:
-                state["T"] = project_3dof(state["T"])   # 冻结 roll/pitch/z，只留 x/y/yaw
+                state["T"] = project_3dof(state["T"])   # 冻结 roll/pitch，只留 x/y/yaw
+            # z 不采纳 2D Pose 的 z（RViz 2D Pose 的 z=0，会把车压到地下）；
+            # 统一锁到 "当前地面 + 雷达对地高度"，重定位也保持这个高度。
+            state["T"], state["z_frozen"] = _apply_z(
+                state["T"], state["T_cb"], state["z_frozen"],
+                ground_grid, sensor_height, z_mode, map_sensor_z)
             state["pending"] = None
             state["label"] = "TRACKING"
-            rospy.loginfo("[map_localizer] 初始位姿换算完成 -> TRACKING")
+            rospy.loginfo("[map_localizer] 初始位姿换算完成 -> TRACKING（z 锁到地面+%.2fm）",
+                          sensor_height)
 
     def on_init(msg):
         # RViz 2D Pose Estimate 给的是"机体系在 map 中的位姿"，需用当前 LIO 里程
@@ -988,6 +1102,11 @@ def main():
         if len(pts) < 100:
             return
         T_cb = lookup_odom(msg.header.stamp)
+        # 每帧把 z 锁到 "当前地面 + 雷达对地高度"：LIO 的 z 漂移由 T_z 反向补偿，
+        # 输出机体系 z 始终跟着地形，不会掉到地图下面。
+        state["T"], state["z_frozen"] = _apply_z(
+            state["T"], T_cb, state["z_frozen"],
+            ground_grid, sensor_height, z_mode, map_sensor_z)
         pts_full = pts   # Scan Context 用完整降采样扫描（描述子对密度敏感，别子采样）
         # 没有初始位姿：先试全局重定位（Scan Context 或 FPFH+RANSAC，无需手动 2D Pose）
         if not state["have"]:
@@ -1115,8 +1234,10 @@ def main():
                 need = max(1, reloc_confirm)
                 if len(cand) >= need and _cands_agree(cand, reloc_consist_dist, reloc_consist_deg):
                     T_commit = _median_pose(cand) if len(cand) > 1 else T_new
+                    T_commit, state["z_frozen"] = _apply_z(
+                        T_commit, T_cb, state["z_frozen"],
+                        ground_grid, sensor_height, z_mode, map_sensor_z)
                     state["T"] = T_commit
-                    state["z_frozen"] = T_commit[2, 3]
                     if use_filter:
                         state["kf"] = PoseFilter3DOF(
                             [T_commit[0, 3], T_commit[1, 3], math.degrees(yaw_of(T_commit))])
@@ -1137,8 +1258,10 @@ def main():
                     if state["reloc_tries"] >= max(1, reloc_max_tries) and cand:
                         # 兜底：一直不一致时，用最近一次候选，避免永远卡在 RELOC
                         T_commit = cand[-1]
+                        T_commit, state["z_frozen"] = _apply_z(
+                            T_commit, T_cb, state["z_frozen"],
+                            ground_grid, sensor_height, z_mode, map_sensor_z)
                         state["T"] = T_commit
-                        state["z_frozen"] = T_commit[2, 3]
                         if use_filter:
                             state["kf"] = PoseFilter3DOF(
                                 [T_commit[0, 3], T_commit[1, 3], math.degrees(yaw_of(T_commit))])
@@ -1183,7 +1306,11 @@ def main():
                     z = [T_new[0, 3], T_new[1, 3], math.degrees(yaw_of(T_new))]
                     if state["kf"].update(z, r_trans, r_yaw):
                         x = state["kf"].x
-                        state["T"] = T_from_rt(rot_z(x[2]), [x[0], x[1], state["z_frozen"]])
+                        z_now = state["z_frozen"] if state["z_frozen"] is not None else 0.0
+                        state["T"] = T_from_rt(rot_z(x[2]), [x[0], x[1], z_now])
+                        state["T"], state["z_frozen"] = _apply_z(
+                            state["T"], T_cb, state["z_frozen"],
+                            ground_grid, sensor_height, z_mode, map_sensor_z)
                         state["lost_count"] = 0
                         state["reject_streak"] = 0
                         state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
@@ -1226,9 +1353,13 @@ def main():
         publish(msg.header.stamp, pts, T_cb)
 
     def publish(stamp, scan_pts, T_cb=None):
+        T_cb_use = T_cb if T_cb is not None else state["T_cb"]
+        # 发布前再锁一次 z：保证 TF/pose/marker 的机体系 z = 地面+雷达高度
+        state["T"], state["z_frozen"] = _apply_z(
+            state["T"], T_cb_use, state["z_frozen"],
+            ground_grid, sensor_height, z_mode, map_sensor_z)
         send_tf(stamp)
         T = state["T"]
-        T_cb_use = T_cb if T_cb is not None else state["T_cb"]
 
         ps = PoseWithCovarianceStamped()
         ps.header.stamp = stamp
@@ -1287,10 +1418,12 @@ def main():
             {"state": state["label"], "ready": bool(state["ready"]),
              "inlier": round(state["inlier"], 3), "rms": round(state["rms"], 3),
              "motion": round(state["motion"], 2), "lost": state["lost_count"],
+             "z": round(T_body[2, 3], 2),
              "score": round(state["score"], 1), "score0": round(state["score0"], 1)})))
         T_pos = compose(state["T"], T_cb_use) if T_cb_use is not None else state["T"]
-        rospy.loginfo_throttle(1.0, "[map_localizer] %s (inlier %.2f, rms %.3f m) @ map(%.1f,%.1f)",
-                               state["label"], state["inlier"], state["rms"], T_pos[0, 3], T_pos[1, 3])
+        rospy.loginfo_throttle(1.0, "[map_localizer] %s (inlier %.2f, rms %.3f m) @ map(%.1f,%.1f, z=%.2f)",
+                               state["label"], state["inlier"], state["rms"],
+                               T_pos[0, 3], T_pos[1, 3], T_pos[2, 3])
 
     rospy.Subscriber("/initialpose", PoseWithCovarianceStamped, on_init)
     rospy.Subscriber(odom_topic, Odometry, on_odom)

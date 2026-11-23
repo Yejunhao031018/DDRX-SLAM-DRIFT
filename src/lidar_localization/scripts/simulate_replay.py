@@ -267,7 +267,7 @@ def main():
     def on_est(msg):
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
-        est_records.append((msg.header.stamp.to_sec(), p.x, p.y, _yaw_of_msg(q)))
+        est_records.append((msg.header.stamp.to_sec(), p.x, p.y, p.z, _yaw_of_msg(q)))
 
     rospy.Subscriber("/localization/pose", PoseWithCovarianceStamped, on_est)
 
@@ -398,7 +398,7 @@ def main():
         if len(gt_path.poses) > 5000:
             gt_path.poses = gt_path.poses[-5000:]
         pub_gt.publish(gt_path)
-        gt_records.append((now.to_sec(), T_gt[0, 3], T_gt[1, 3],
+        gt_records.append((now.to_sec(), T_gt[0, 3], T_gt[1, 3], T_gt[2, 3],
                            math.atan2(T_gt[1, 0], T_gt[0, 0])))
 
         rate.sleep()
@@ -413,11 +413,13 @@ def main():
     rows = []
     errs = []
     yaw_errs = []
+    z_errs = []
     times = []
-    for t_est, x, y, yaw in est_records:
-        tg, gx, gy, gyaw = min(gt_records, key=lambda g: abs(g[0] - t_est))
+    for t_est, x, y, z, yaw in est_records:
+        tg, gx, gy, gz, gyaw = min(gt_records, key=lambda g: abs(g[0] - t_est))
         e = float(np.hypot(x - gx, y - gy))
         ey = abs(_wrap_deg(math.degrees(yaw - gyaw)))
+        ez = abs(z - gz)
         if drift_records:
             dg = min(drift_records, key=lambda d: abs(d[0] - t_est))
             ddx, ddy, ddyaw = dg[1], dg[2], dg[3]
@@ -425,17 +427,21 @@ def main():
             ddx = ddy = ddyaw = 0.0
         errs.append(e)
         yaw_errs.append(ey)
+        z_errs.append(ez)
         times.append(t_est)
-        rows.append((t_est, x, y, math.degrees(yaw), gx, gy, math.degrees(gyaw),
-                     e, ey, ddx, ddy, ddyaw))
+        rows.append((t_est, x, y, z, math.degrees(yaw), gx, gy, gz,
+                     math.degrees(gyaw), e, ey, ez, ddx, ddy, ddyaw))
 
     st = _stats(errs)
     sy = _stats(yaw_errs)
+    sz = _stats(z_errs)
     rospy.loginfo("[simulate_replay] === ATE 评测（%d 帧）===", st["n"])
     rospy.loginfo("  位置: 均值 %.2f m，中位 %.2f，RMSE %.2f，p95 %.2f，最大 %.2f",
                   st["mean"], st["median"], st["rmse"], st["p95"], st["max"])
     rospy.loginfo("  航向: 均值 %.2f°，中位 %.2f，p95 %.2f，最大 %.2f",
                   sy["mean"], sy["median"], sy["p95"], sy["max"])
+    rospy.loginfo("  Z  : 均值 %.2f m，中位 %.2f，最大 %.2f（锁地面后应远小于改前）",
+                  sz["mean"], sz["median"], sz["max"])
     rospy.loginfo("  前 20 帧平均 %.2f m，后 20 帧平均 %.2f m（看能否纠回来）",
                   st["first20"], st["last20"])
     if args.drift_mode != "none":
@@ -459,10 +465,11 @@ def main():
                           ("用时 %.2fs" % settle) if settle is not None else "未收敛")
     if args.out_csv:
         with open(args.out_csv, "w") as f:
-            f.write("t,est_x,est_y,est_yaw_deg,gt_x,gt_y,gt_yaw_deg,err_m,err_yaw_deg,"
-                    "drift_x,drift_y,drift_yaw_deg\n")
+            f.write("t,est_x,est_y,est_z,est_yaw_deg,gt_x,gt_y,gt_z,gt_yaw_deg,"
+                    "err_m,err_yaw_deg,err_z,drift_x,drift_y,drift_yaw_deg\n")
             for r in rows:
-                f.write("%.6f,%.4f,%.4f,%.3f,%.4f,%.4f,%.3f,%.4f,%.3f,%.4f,%.4f,%.3f\n" % r)
+                f.write("%.6f,%.4f,%.4f,%.4f,%.3f,%.4f,%.4f,%.4f,%.3f,"
+                        "%.4f,%.3f,%.4f,%.4f,%.4f,%.3f\n" % r)
         rospy.loginfo("  逐帧误差已写入 %s", args.out_csv)
     return 0
 
