@@ -23,11 +23,14 @@ global_reloc_enable: true # 首帧无初值时的全局重定位总开关（fals
 sc_min_dist: 0.45        # Scan Context 命中阈值（越小越严；0.5 在自相似场景不可靠）
 match_hz: 2.0           # 地图配准频率（Hz）：LIO 10Hz 连续输出，配准做纠偏（1Hz 太慢，2Hz 更跟手）
 constrain_3dof: true    # 地面约束：冻结 roll/pitch，只优化 x/y/yaw
-z_mode: anchor         # z 策略：anchor=首次定住 T_z，跟踪/重定位保持同一高度偏置（推荐）
-                        #          ground=锁"地面网格+雷达对地高度"（依赖地图地面质量）
+z_mode: anchor         # z 策略：anchor=首次定住 T_z；plane=平地机体系 z 恒为 plane_z；
+                        #          ground=锁"地面网格+雷达对地高度"
+plane_z: 0.0           # plane 用：平地机体系 z（地图起点 0；v4 后半段约 5.4，按实地设）
 map_sensor_z: 0.0       # anchor 用：地图起点传感器 z（v4 约 0.0）
 sensor_height: 0.0      # ground 用：雷达对地高度(m)；0=自动用地面网格低分位
 ground_grid_res: 1.0    # ground 用：地面高度网格分辨率(m)
+project_output_3dof: true # /localization/pose 和 marker 输出水平位姿（roll/pitch=0）；
+                          # TF/扫描仍保留雷达安装倾角，扫描对齐不受影响
 filter_ground: true   # 地面过滤：删水平面点只留竖直结构（室外路面无特征，开了可能更准）
 ground_nz_thresh: 0.7   # 地面过滤阈值：法向 |nz| < 此值视为"竖直结构"保留（越大删得越少）
 filter_flat: false  # 平面过滤：本场景是大片外墙/玻璃幕墙（平面就是主要结构），关掉保留墙面更稳
