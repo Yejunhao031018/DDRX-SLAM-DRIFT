@@ -1,0 +1,37 @@
+# 定位节点参数（默认值按方案建议）
+prior_map: ""          # 先验地图 PCD（必填，绝对路径，如 $HOME/fast_livo2_ws/map/<名字>/all_downsampled_points.pcd）
+scan_topic: "/cloud_registered"       # LIO 输出的去畸变点云（camera_init 系）
+odom_topic: "/aft_mapped_to_init"     # LIO 位姿（预测用）
+voxel: 0.25             # 先验地图体素 (m)，用于 ICP 的 KD-tree/法向
+scan_voxel: 0.25         # 实时扫描体素 (m)，控制 ICP 计算量
+display_voxel: 0.5       # 先验地图"显示"体素 (m)，只影响 RViz 渲染，越粗越不挡视线
+normals_k: 10           # 法向估计近邻数
+smooth_alpha: 0.5       # 修正平滑系数（0.15 太阻尼，改 0.5 让配准"拉得动"）
+coarse_dist: 1.0        # 粗配准对应距离 (m)
+fine_dist: 0.4          # 精配准对应距离 (m)
+good_inlier: 0.40       # TRACKING 阈值
+lost_inlier: 0.20       # LOST 阈值
+max_rms: 0.25           # 残差上限 (m)
+yaw_search_step: 5.0    # yaw 搜索步长 (deg)，每帧都开（粗配准对自相似结构更稳）
+yaw_search_range: 35.0  # yaw 搜索范围 (deg)
+jump_max_dist: 1.5      # 跟踪拒跳变：单帧平移增量上限 (m)。0.5 太严会拒掉正常纠偏
+jump_max_deg: 30.0      # 跟踪拒跳变：单帧旋转增量上限 (deg)
+scan_context_db: ""     # Scan Context 描述子库 .npz（build_scan_context.py 生成；空=不用全局重定位）
+lost_sc_thresh: 10    # 连续 LOST 多少帧后触发一次 Scan Context 全局找回
+match_hz: 2.0           # 地图配准频率（Hz）：LIO 10Hz 连续输出，配准做纠偏（1Hz 太慢，2Hz 更跟手）
+constrain_3dof: true    # 地面约束：冻结 roll/pitch/z，只优化 x/y/yaw（室外车载标配）
+filter_ground: true   # 地面过滤：删水平面点只留竖直结构（室外路面无特征，开了可能更准）
+ground_nz_thresh: 0.7   # 地面过滤阈值：法向 |nz| < 此值视为"竖直结构"保留（越大删得越少）
+filter_flat: false  # 平面过滤：本场景是大片外墙/玻璃幕墙（平面就是主要结构），关掉保留墙面更稳
+flat_curv_thresh: 0.01  # 平面过滤阈值：曲率 > 此值视为"边角特征"保留（越大删得越多）
+matcher: open3d      # 配准算法：icp（手写，默认保留）| open3d（C++ 内核，更稳）
+open3d_method: point_to_plane   # open3d 用：point_to_plane（0.13 没有 gicp，设 gicp 会自动回退）
+use_filter: true        # 卡尔曼门控：配准修正用新息马氏距离门控，避免坏观测把好位姿修坏
+local_radius: 60.0     # 局部子图半径(m)：只匹配当前位姿附近的点，杜绝大范围跳变
+motion_gate: 0.1      # IMU 运动门控(m)：一个匹配周期内 IMU 移动 < 此值就冻结修正，只信 IMU（停车不抖）
+reloc_method: open3d  # 全局重定位方法：scan_context | open3d（FPFH+RANSAC，对重复几何更鲁棒）
+global_voxel: 1.0     # 全局配准地图体素(m)：建 FPFH 特征用的地图降采样
+global_src_voxel: 0.5 # 全局配准扫描体素(m)
+global_max_corr: 1.0  # 全局配准 RANSAC 最大对应距离(m)
+map_frame: "map"
+lio_frame: "camera_init"

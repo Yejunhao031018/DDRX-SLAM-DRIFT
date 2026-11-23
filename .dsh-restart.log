@@ -1,0 +1,7 @@
+=== restart requested 2026-11-16T20:04:30+08:00 old_pid=62603
+old instance exited at 2026-11-16T20:04:39+08:00
+relaunch issued, launcher pid 106114
+--- running dsh-linux procs:
+ 106906       00:02 /snap/dsh-linux/1/dsh-linux --no-sandbox
+--- web port:
+=== restart finished 2026-11-16T20:05:04+08:00

@@ -1,0 +1,18 @@
+# 占位相机内参文件。
+# 说明：LIVMapper::initializeComponents() 会无条件调用
+#       vk::camera_loader::loadFromRosNs("laserMapping", cam)，
+#       若参数缺失会直接抛异常。因此在纯 LIO（img_en: 0）模式下
+#       仍需要给出一组"合法但不会被使用"的相机参数。
+#       若日后接入真实相机，请替换为标定结果（参考 camera_pinhole.yaml）。
+cam_model: Pinhole
+cam_width: 640
+cam_height: 480
+scale: 1.0
+cam_fx: 500.0
+cam_fy: 500.0
+cam_cx: 320.0
+cam_cy: 240.0
+cam_d0: 0.0
+cam_d1: 0.0
+cam_d2: 0.0
+cam_d3: 0.0

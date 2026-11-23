@@ -1,0 +1,38 @@
+<launch>
+	<!-- FAST-LIVO2 + Livox MID-360 纯 LiDAR-惯性建图（无相机） -->
+
+	<arg name="rviz" default="true" />
+
+	<!-- 参数文件：
+	       mid360_lio.yaml        原始配置（室内/低速基准，便于对比）
+	       mid360_lio_robust.yaml 长距离/高动态调参 + ZUPT + 退化检测（推荐室外用）
+	     --> 
+	<arg name="config" default="mid360_lio.yaml" />
+
+	<!-- 结果目录（点云 + 位姿）。run_mid360.sh 会按地图名字传成 map/<名字>/；
+	     留空则回退到 <FAST-LIVO2 源码目录>/Log/pcd/ -->
+	<arg name="pcd_dir" default="" />
+
+	<!-- 关键帧保存间隔：>0 时每 N 帧存一个关键帧 pcd（回环/PGO 需要），
+	     0 表示沿用参数文件里的 pcd_save/interval（-1 = 只存合并地图） -->
+	<arg name="kf_interval" default="0" />
+
+	<!-- 算法参数（含 img_en: 0，进入 ONLY_LIO 模式） -->
+	<rosparam command="load" file="$(find fast_livo)/config/$(arg config)" />
+	<!-- 只有显式给了 pcd_dir 才覆盖，否则算法内部回退到 Log/pcd/ -->
+	<param if="$(eval arg('pcd_dir') != '')" name="pcd_save/pcd_dir"
+	       value="$(arg pcd_dir)" type="string" />
+	<param if="$(eval int(arg('kf_interval')) > 0)" name="pcd_save/interval"
+	       value="$(arg kf_interval)" type="int" />
+
+	<node pkg="fast_livo" type="fastlivo_mapping" name="laserMapping" output="screen">
+		<!-- vikit 的相机加载器要求该命名空间下必须有相机参数，纯 LIO 时用占位值 -->
+		<rosparam file="$(find fast_livo)/config/camera_no_cam.yaml" />
+	</node>
+
+	<group if="$(arg rviz)">
+		<node launch-prefix="nice" pkg="rviz" type="rviz" name="rviz"
+		      args="-d $(find fast_livo)/rviz_cfg/mid360_lio.rviz" />
+	</group>
+
+</launch>

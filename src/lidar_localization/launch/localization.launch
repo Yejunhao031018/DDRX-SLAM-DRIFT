@@ -1,0 +1,16 @@
+<launch>
+  <arg name="prior_map" default="" doc="先验地图 PCD（绝对路径，必填）"/>
+  <arg name="scan_context_db" default="" doc="Scan Context 描述子库 .npz（可选，空=不用全局重定位）"/>
+  <arg name="rviz" default="true"/>
+
+  <node pkg="lidar_localization" type="map_localizer.py" name="map_localizer" output="screen">
+    <rosparam command="load" file="$(find lidar_localization)/config/map_localizer.yaml"/>
+    <param name="prior_map" value="$(arg prior_map)"/>
+    <param name="scan_context_db" value="$(arg scan_context_db)"/>
+  </node>
+
+  <group if="$(arg rviz)">
+    <node pkg="rviz" type="rviz" name="rviz_loc"
+          args="-d $(find lidar_localization)/rviz/localization.rviz"/>
+  </group>
+</launch>

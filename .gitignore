@@ -1,0 +1,9 @@
+build/
+devel/
+install/
+logs/
+thirdparty/sophus_install/
+*.bag
+__pycache__/
+*.pyc
+map/
