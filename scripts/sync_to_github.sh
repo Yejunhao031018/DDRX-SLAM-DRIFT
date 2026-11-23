@@ -3,21 +3,21 @@
 # 用法（在终端里，先进入工作空间）：
 #   cd /home/yjh/fast_livo2_ws
 #   bash scripts/sync_to_github.sh
-# 或指定远程：bash scripts/sync_to_github.sh git@github.com:用户名/DDRX-SLAM-DRIFT.git
+# 或指定远程：bash scripts/sync_to_github.sh https://github.com/yejunhao031018/DDRX-SLAM-DRIFT.git
 set -e
 cd "$(dirname "$0")/.."
 
-REMOTE="${1:-git@github.com:kersonkery/DDRX-SLAM-DRIFT.git}"
+REMOTE="${1:-git@github.com:yejunhao031018/DDRX-SLAM-DRIFT.git}"
 
-# 1. 若未初始化 git 仓库，则初始化并加 remote
+# 1. 初始化（若未初始化）并设置远程地址（已存在就改，避免残留旧地址）
 if [ ! -d .git ]; then
     echo "== 初始化 git 仓库 =="
     git init
-    git remote add origin "$REMOTE"
+fi
+if git remote get-url origin >/dev/null 2>&1; then
+    git remote set-url origin "$REMOTE"
 else
-    if ! git remote get-url origin >/dev/null 2>&1; then
-        git remote add origin "$REMOTE"
-    fi
+    git remote add origin "$REMOTE"
 fi
 
 # 2. 暂存（.gitignore 已排除 build/devel/map/logs/__pycache__/*.pyc 等）
