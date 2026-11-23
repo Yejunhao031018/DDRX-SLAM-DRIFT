@@ -8,6 +8,8 @@
   * 用真实轨迹（lidar_poses.txt）
   * 支持 --init-err-xyz / --init-err-yaw 注入初始位姿误差
   * 支持 --teleport-at/--teleport-dxyz 注入一次"里程跳变"（默认只跳 odom，GT 不动）
+  * 支持 --drift-mode：注入时变 LIO 世界系漂移（smooth 单调累积 / randomwalk 平滑游走），
+    位姿和点云一起漂、GT 不动；绿线/黄线的差就是定位层跟踪漂移的残差
   * 支持 --start-at 跳过开头静止段，支持等待 /localization/ready 握手（不再丢前 N 帧）
   * 支持 --scan-mode render：按球面 z-buffer 从先验地图渲染"类 MID-360"扫描
     （遮挡 + 量程 + 视场 + 噪声 + 丢点），比"直接回放建图关键帧"更接近真实传感器
@@ -129,6 +131,37 @@ def _stats(errs):
     }
 
 
+def _smoothstep(x):
+    x = min(max(float(x), 0.0), 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _drift_offsets(mode, t, amp_xy, amp_yaw, period, cfg=None):
+    """返回注入到 camera_init 的漂移 (dx, dy, dyaw_deg)；t=0 时恒为 0。
+
+    smooth    : 在 period 秒内平滑累积到 (amp_xy, 0.5*amp_xy, amp_yaw)，之后保持；
+                模拟 LIO 世界系随里程累积的单调漂移。
+    randomwalk: 多个不同频率正弦叠加的平滑游走，幅度约 ±(amp_xy, amp_xy, amp_yaw)；
+                比单调漂移更像真实 LIO 的随机游走，且不会无限发散。
+    """
+    if mode == "none":
+        return 0.0, 0.0, 0.0
+    period = max(float(period), 1e-6)
+    if mode == "smooth":
+        s = _smoothstep(t / period)
+        return amp_xy * s, 0.5 * amp_xy * s, amp_yaw * s
+    # randomwalk：sin 零相位保证 t=0 时为 0；cfg 由启动时按 seed 生成
+    w = 2.0 * math.pi / period
+    c = cfg or {}
+    fx, gx = c.get("fx", 0.7), c.get("gx", 1.9)
+    fy, gy = c.get("fy", 1.1), c.get("gy", 2.3)
+    fz, gz = c.get("fz", 0.9), c.get("gz", 1.7)
+    dx = amp_xy * (0.6 * math.sin(fx * w * t) + 0.4 * math.sin(gx * w * t))
+    dy = amp_xy * (0.5 * math.sin(fy * w * t) + 0.3 * math.sin(gy * w * t))
+    dyaw = amp_yaw * (0.7 * math.sin(fz * w * t) + 0.3 * math.sin(gz * w * t))
+    return dx, dy, dyaw
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--map-dir", default="", help="地图目录（含关键帧 PCD + lidar_poses.txt）")
@@ -156,6 +189,14 @@ def main():
     ap.add_argument("--render-min-el", type=float, default=-7.0, help="render 最小俯仰(deg)")
     ap.add_argument("--render-max-el", type=float, default=52.0, help="render 最大俯仰(deg)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--drift-mode", choices=("none", "smooth", "randomwalk"), default="none",
+                    help="注入 LIO 世界系漂移：none|smooth(单调累积)|randomwalk(平滑游走)")
+    ap.add_argument("--drift-xy", type=float, default=1.0,
+                    help="漂移平移幅度(m)：smooth=最大累积量，randomwalk=约最大幅度")
+    ap.add_argument("--drift-yaw", type=float, default=1.0, help="漂移航向幅度(deg)")
+    ap.add_argument("--drift-period", type=float, default=120.0,
+                    help="漂移周期(s，按轨迹时间；smooth 在此时间内累积到最大)")
+    ap.add_argument("--drift-seed", type=int, default=0, help="randomwalk 的随机种子")
     ap.add_argument("--wait-ready", type=int, default=1, help="1=等 /localization/ready 后再开始（推荐）")
     ap.add_argument("--ready-timeout", type=float, default=60.0)
     ap.add_argument("--out-csv", default="", help="逐帧误差 CSV 输出路径")
@@ -194,6 +235,15 @@ def main():
         rospy.loginfo("[simulate_replay] 渲染地图 %d 点（体素 %.2f m）",
                       len(render_map), args.render_voxel)
     rng = np.random.default_rng(args.seed)
+    drift_cfg = None
+    if args.drift_mode == "randomwalk":
+        rd = np.random.default_rng(args.drift_seed)
+        drift_cfg = {
+            "fx": float(rd.uniform(0.5, 1.5)), "gx": float(rd.uniform(1.6, 2.6)),
+            "fy": float(rd.uniform(0.8, 1.8)), "gy": float(rd.uniform(2.0, 3.0)),
+            "fz": float(rd.uniform(0.6, 1.4)), "gz": float(rd.uniform(1.5, 2.5)),
+        }
+    t0_traj = frames[0][0]
 
     oxyz = [float(x) for x in args.offset_xyz.split(",")]
     T_offset = M.T_from_rt(M.rot_z(args.offset_yaw), oxyz)   # T_map_camera_init 真值
@@ -210,6 +260,8 @@ def main():
 
     est_records = []   # [(t, x, y, yaw)]
     gt_records = []
+    drift_records = []
+    drift_max = [0.0, 0.0]
     teleport_time = [None]
 
     def on_est(msg):
@@ -290,7 +342,24 @@ def main():
             T_cb = M.compose(J, T_cb)
             scan_cam = M.transform_pts(J, scan_cam)
 
+        # 注入 LIO 世界系漂移：位姿和点云一起漂，物理位置/GT 不动。
+        # 这样定位层要估的 T_map_camera_init 变成时变 T_offset·D(t)⁻¹，
+        # 绿线/黄线的差就是定位层跟踪漂移的残差（不再是代数恒等）。
+        dx = dy = dyaw = 0.0
+        if args.drift_mode != "none":
+            t_rel = max(0.0, float(stamp) - float(t0_traj))
+            dx, dy, dyaw = _drift_offsets(args.drift_mode, t_rel, args.drift_xy,
+                                          args.drift_yaw, args.drift_period, drift_cfg)
+            D = M.T_from_rt(M.rot_z(dyaw), [dx, dy, 0.0])
+            T_cb = M.compose(D, T_cb)
+            scan_cam = M.transform_pts(D, scan_cam)
+            drift_max[0] = max(drift_max[0], math.hypot(dx, dy))
+            drift_max[1] = max(drift_max[1], abs(dyaw))
+            rospy.loginfo_throttle(5.0,
+                "[simulate_replay] 注入 LIO 漂移 xy=(%.2f,%.2f) yaw=%.2f°", dx, dy, dyaw)
+
         now = rospy.Time.now()
+        drift_records.append((now.to_sec(), dx, dy, dyaw))
         od = Odometry()
         od.header.stamp = now
         od.header.frame_id = "camera_init"
@@ -349,10 +418,16 @@ def main():
         tg, gx, gy, gyaw = min(gt_records, key=lambda g: abs(g[0] - t_est))
         e = float(np.hypot(x - gx, y - gy))
         ey = abs(_wrap_deg(math.degrees(yaw - gyaw)))
+        if drift_records:
+            dg = min(drift_records, key=lambda d: abs(d[0] - t_est))
+            ddx, ddy, ddyaw = dg[1], dg[2], dg[3]
+        else:
+            ddx = ddy = ddyaw = 0.0
         errs.append(e)
         yaw_errs.append(ey)
         times.append(t_est)
-        rows.append((t_est, x, y, math.degrees(yaw), gx, gy, math.degrees(gyaw), e, ey))
+        rows.append((t_est, x, y, math.degrees(yaw), gx, gy, math.degrees(gyaw),
+                     e, ey, ddx, ddy, ddyaw))
 
     st = _stats(errs)
     sy = _stats(yaw_errs)
@@ -363,6 +438,13 @@ def main():
                   sy["mean"], sy["median"], sy["p95"], sy["max"])
     rospy.loginfo("  前 20 帧平均 %.2f m，后 20 帧平均 %.2f m（看能否纠回来）",
                   st["first20"], st["last20"])
+    if args.drift_mode != "none":
+        rospy.loginfo("  注入漂移: max |xy| %.2f m, max |yaw| %.2f°（mode=%s, period=%.0fs）",
+                      drift_max[0], drift_max[1], args.drift_mode, args.drift_period)
+        if drift_records:
+            _, dxe, dye, dyae = drift_records[-1]
+            rospy.loginfo("  末帧漂移: xy=(%.2f, %.2f) yaw=%.2f° → 上面 ATE 就是跟踪残差",
+                          dxe, dye, dyae)
     if teleport_time[0] is not None:
         t_tp = teleport_time[0]
         post = [(times[i], errs[i]) for i in range(len(errs)) if times[i] >= t_tp]
@@ -377,9 +459,10 @@ def main():
                           ("用时 %.2fs" % settle) if settle is not None else "未收敛")
     if args.out_csv:
         with open(args.out_csv, "w") as f:
-            f.write("t,est_x,est_y,est_yaw_deg,gt_x,gt_y,gt_yaw_deg,err_m,err_yaw_deg\n")
+            f.write("t,est_x,est_y,est_yaw_deg,gt_x,gt_y,gt_yaw_deg,err_m,err_yaw_deg,"
+                    "drift_x,drift_y,drift_yaw_deg\n")
             for r in rows:
-                f.write("%.6f,%.4f,%.4f,%.3f,%.4f,%.4f,%.3f,%.4f,%.3f\n" % r)
+                f.write("%.6f,%.4f,%.4f,%.3f,%.4f,%.4f,%.3f,%.4f,%.3f,%.4f,%.4f,%.3f\n" % r)
         rospy.loginfo("  逐帧误差已写入 %s", args.out_csv)
     return 0
 

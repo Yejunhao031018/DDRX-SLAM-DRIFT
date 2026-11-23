@@ -11,6 +11,11 @@
   <arg name="teleport_dxyz" default="2.0,0,0" doc="跳变平移(m)"/>
   <arg name="teleport_mode" default="odom" doc="odom=只跳里程（推荐）| gt=GT+里程一起跳（压测）| none"/>
   <arg name="scan_mode" default="keyframe" doc="keyframe=回放建图关键帧 | render=按传感器模型渲染（推荐）"/>
+  <arg name="drift_mode" default="none" doc="注入 LIO 漂移：none|smooth(单调累积)|randomwalk(平滑游走)"/>
+  <arg name="drift_xy" default="1.0" doc="漂移平移幅度(m)"/>
+  <arg name="drift_yaw" default="1.0" doc="漂移航向幅度(deg)"/>
+  <arg name="drift_period" default="120.0" doc="漂移周期(s，按轨迹时间)"/>
+  <arg name="drift_seed" default="0" doc="randomwalk 随机种子"/>
   <arg name="out_csv" default="/tmp/sim_replay_ate.csv" doc="逐帧误差 CSV 输出路径"/>
   <arg name="wait_ready" default="1" doc="1=等 /localization/ready 后再开始"/>
   <arg name="rviz" default="true"/>
@@ -23,6 +28,9 @@
               --init-err-xyz $(arg init_err_xyz) --init-err-yaw $(arg init_err_yaw)
               --teleport-at $(arg teleport_at) --teleport-dxyz $(arg teleport_dxyz)
               --teleport-mode $(arg teleport_mode) --scan-mode $(arg scan_mode)
+              --drift-mode $(arg drift_mode) --drift-xy $(arg drift_xy)
+              --drift-yaw $(arg drift_yaw) --drift-period $(arg drift_period)
+              --drift-seed $(arg drift_seed)
               --wait-ready $(arg wait_ready) --out-csv $(arg out_csv)"/>
 
   <!-- 定位节点 -->
