@@ -23,7 +23,7 @@ global_reloc_enable: true # 首帧无初值时的全局重定位总开关（fals
 sc_min_dist: 0.45        # Scan Context 命中阈值（越小越严；0.5 在自相似场景不可靠）
 match_hz: 2.0           # 地图配准频率（Hz）：LIO 10Hz 连续输出，配准做纠偏（1Hz 太慢，2Hz 更跟手）
 constrain_3dof: true    # 地面约束：冻结 roll/pitch，只优化 x/y/yaw
-z_mode: anchor         # z 策略：anchor=首次定住 T_z；plane=平地机体系 z 恒为 plane_z；
+z_mode: plane         # z 策略：anchor=首次定住 T_z；plane=平地机体系 z 恒为 plane_z；
                         #          ground=锁"地面网格+雷达对地高度"
 plane_z: 0.0           # plane 用：平地机体系 z（地图起点 0；v4 后半段约 5.4，按实地设）
 map_sensor_z: 0.0       # anchor 用：地图起点传感器 z（v4 约 0.0）
@@ -60,6 +60,8 @@ reloc_consist_dist: 0.5 # 连续候选一致判据：平移差 < 此值(m)
 reloc_consist_deg: 3.0  # 连续候选一致判据：航向差 < 此值(deg)
 reloc_max_tries: 6      # 连续不一致/未命中的最大尝试次数，超过则采用最近候选（DEGRADED）
 reloc_init_margin: 0.15 # 搜索分数必须比 T0 自身高此比例，才允许改动手动/全局初值
+max_reloc_jump: 30.0    # 自动重定位 T 跳变上限(m)：超过就拒绝并冻结 T；手动 2D Pose 不受限
+lost_freeze_after: 5   # 连续 LOST 超过多少帧后冻结 T、不再反复自动重定位（等 2D Pose/GPS）
 
 # ---- 运动门控 ----
 motion_gate_max_still: 10.0 # 静止冻结修正的最长时间(s)：超过后仍允许纠偏，避免停车永久不修正

@@ -873,6 +873,8 @@ def main():
     reloc_consist_deg = rospy.get_param("~reloc_consist_deg", 3.0)
     reloc_max_tries = int(rospy.get_param("~reloc_max_tries", 6))
     reloc_init_margin = rospy.get_param("~reloc_init_margin", 0.15)
+    max_reloc_jump = float(rospy.get_param("~max_reloc_jump", 30.0))
+    lost_freeze_after = int(rospy.get_param("~lost_freeze_after", 5))
     lost_reloc_enable = bool(rospy.get_param("~lost_reloc_enable", False))
     global_reloc_enable = bool(rospy.get_param("~global_reloc_enable", True))
     sc_min_dist = rospy.get_param("~sc_min_dist", 0.45)
@@ -890,7 +892,8 @@ def main():
              "last_match": None, "kf": None, "z_frozen": None, "path_last": None,
              "reject_streak": 0, "match_T_cb": None, "motion": 0.0,
              "odom_buf": [], "ready": False, "reloc_cand": [], "reloc_tries": 0,
-             "still_since": None, "score": 0.0, "score0": 0.0}
+             "still_since": None, "score": 0.0, "score0": 0.0,
+             "first_source": None, "T_valid": False, "health": True}
     tfb = tf2_ros.TransformBroadcaster()
 
     def send_tf(stamp):
@@ -999,6 +1002,7 @@ def main():
     pub_path = rospy.Publisher("/localization/path", Path, queue_size=5)
     pub_marker = rospy.Publisher("/localization/vehicle_marker", Marker, queue_size=5)
     pub_ready = rospy.Publisher("/localization/ready", Bool, queue_size=1, latch=True)
+    pub_health = rospy.Publisher("/localization/health", Bool, queue_size=1, latch=True)
     path_msg = Path()
     path_msg.header.frame_id = map_frame
     # 先验地图一次性（锁存）发布给 RViz：显示用更粗体素，减少遮挡、加快渲染
@@ -1034,6 +1038,7 @@ def main():
         state["pending"] = T_from_rt(R, t)
         state["have"] = True
         state["first"] = True   # 下一帧扫描：重定位窗口 + 先验惩罚 + 连续确认
+        state["first_source"] = "init"   # 手动 2D Pose：允许大跳变，不受 max_reloc_jump 限制
         state["reloc_cand"] = []
         state["reloc_tries"] = 0
         state["label"] = "RELOC" if reloc_confirm > 1 else "TRACKING"
@@ -1137,6 +1142,7 @@ def main():
             if try_reloc(pts_full, T_cb):
                 state["have"] = True
                 state["first"] = True
+                state["first_source"] = "auto"
                 state["reloc_cand"] = []
                 state["reloc_tries"] = 0
                 state["label"] = "RELOC" if reloc_confirm > 1 else "TRACKING"
@@ -1174,6 +1180,7 @@ def main():
                 if try_reloc(pts_full, T_cb):
                     state["lost_count"] = 0
                     state["first"] = True   # 让下一轮走"重定位确认"
+                    state["first_source"] = "auto"
                     state["reloc_cand"] = []
                     state["reloc_tries"] = 0
             # 扫描地面过滤：只在配准周期做。原来放在 10Hz 的 on_scan 里，
@@ -1249,18 +1256,36 @@ def main():
                     T_commit, state["z_frozen"] = _apply_z(
                         T_commit, T_cb, state["z_frozen"],
                         ground_grid, sensor_height, z_mode, map_sensor_z, plane_z)
-                    state["T"] = T_commit
-                    if use_filter:
-                        state["kf"] = PoseFilter3DOF(
-                            [T_commit[0, 3], T_commit[1, 3], math.degrees(yaw_of(T_commit))])
-                    state["first"] = False
-                    state["lost_count"] = 0
-                    state["reloc_tries"] = 0
-                    state["reloc_cand"] = []
-                    state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
-                        else "DEGRADED"
-                    rospy.loginfo("[map_localizer] 重定位确认 %d/%d -> %s（inlier %.2f, rms %.3f）",
-                                  len(cand), need, state["label"], inlier, rms)
+                    jump = float(np.linalg.norm(T_commit[:3, 3] - state["T"][:3, 3]))
+                    if (state.get("first_source") == "auto" and state.get("T_valid")
+                            and jump > max_reloc_jump):
+                        # 自动重定位想把 T 拉走太远：拒绝并冻结 T，保持 LOST。
+                        # 手动 2D Pose（first_source=init）不受这个限制。
+                        state["first"] = False
+                        state["first_source"] = None
+                        state["reloc_cand"] = []
+                        state["reloc_tries"] = 0
+                        state["label"] = "LOST"
+                        state["lost_count"] += 1
+                        state["health"] = False
+                        rospy.logwarn_throttle(2.0,
+                            "[map_localizer] 自动重定位 T 跳变 %.1fm > %.1fm，拒绝并冻结 T",
+                            jump, max_reloc_jump)
+                    else:
+                        state["T"] = T_commit
+                        state["T_valid"] = True
+                        state["first_source"] = None
+                        if use_filter:
+                            state["kf"] = PoseFilter3DOF(
+                                [T_commit[0, 3], T_commit[1, 3], math.degrees(yaw_of(T_commit))])
+                        state["first"] = False
+                        state["lost_count"] = 0
+                        state["reloc_tries"] = 0
+                        state["reloc_cand"] = []
+                        state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
+                            else "DEGRADED"
+                        rospy.loginfo("[map_localizer] 重定位确认 %d/%d -> %s（inlier %.2f, rms %.3f）",
+                                      len(cand), need, state["label"], inlier, rms)
                 else:
                     state["reloc_tries"] += 1
                     state["label"] = "RELOC"
@@ -1333,14 +1358,25 @@ def main():
                             # 连续门控拒绝 = 观测和当前 T 差太远（可能是 LIO 世界系跳了、
                             # 车被搬走、或初值坏了）。不要用 ±1m 跟踪窗口硬采纳；
                             # 切到重定位窗口（±5m）+ 连续确认，才可能真正纠回来。
-                            state["first"] = True
-                            state["reloc_cand"] = []
-                            state["reloc_tries"] = 0
-                            state["reject_streak"] = 0
-                            state["label"] = "RELOC"
-                            rospy.logwarn_throttle(2.0,
-                                "[map_localizer] 连续 3 次门控拒绝 → 切重定位窗口（±%.1fm）重试",
-                                corr_reloc_range)
+                            if state["lost_count"] >= lost_freeze_after:
+                                # 已经连续 LOST 很久：冻结 T，不再反复自动重定位
+                                state["reject_streak"] = 0
+                                state["label"] = "LOST"
+                                state["lost_count"] += 1
+                                state["health"] = False
+                                rospy.logwarn_throttle(2.0,
+                                    "[map_localizer] 连续 LOST 超 %d 帧 → 冻结 T，"
+                                    "不再自动重定位（等 2D Pose/GPS）", lost_freeze_after)
+                            else:
+                                state["first"] = True
+                                state["first_source"] = "auto"
+                                state["reloc_cand"] = []
+                                state["reloc_tries"] = 0
+                                state["reject_streak"] = 0
+                                state["label"] = "RELOC"
+                                rospy.logwarn_throttle(2.0,
+                                    "[map_localizer] 连续 3 次门控拒绝 → 切重定位窗口（±%.1fm）重试",
+                                    corr_reloc_range)
                         else:
                             state["label"] = "LOST"
                             state["lost_count"] += 1
@@ -1430,8 +1466,12 @@ def main():
             Header(stamp=stamp, frame_id=map_frame), aligned.astype(np.float32)))
         rospy.loginfo_throttle(3.0, "[map_localizer] 发布扫描 %d 点 @ map(%.1f,%.1f)",
                                len(aligned), T[0, 3], T[1, 3])
+        health = bool(state["label"] == "TRACKING" and state["lost_count"] == 0)
+        state["health"] = health
+        pub_health.publish(Bool(data=health))
         pub_status.publish(String(json.dumps(
             {"state": state["label"], "ready": bool(state["ready"]),
+             "health": health,
              "inlier": round(state["inlier"], 3), "rms": round(state["rms"], 3),
              "motion": round(state["motion"], 2), "lost": state["lost_count"],
              "z": round(T_body[2, 3], 2),
