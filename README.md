@@ -1,17 +1,39 @@
-# fast_livo2_ws —— FAST-LIVO2 + Livox MID-360 纯 LiDAR-惯性建图工作空间
+# fast_livo2_ws —— FAST-LIVO2 + Livox MID-360 纯 LiDAR-惯性**建图 + 定位**工作空间
 
 把 **FAST-LIVO2** 改造成「**只用 Livox MID-360（自带 IMU）建图**」的形态：
 关闭视觉分支（`img_en: 0`），算法内部自动进入 `ONLY_LIO` 模式（即 FAST-LIO2 那样的
 LiDAR-Inertial 建图），因此**不需要相机、不需要图像话题、不需要相机标定**。
+在此之上另有一个**独立的定位包** `lidar_localization`：只订阅 LIO 产物，把实时点云配准到
+建图存下的先验地图上，输出 `map` 系位姿并实时校正 LIO 漂移（**不改动建图代码**）。
+
+## 当前状态一览（2026-12-07）
+
+| 环节 | 状态 | 关键结论 |
+|---|---|---|
+| MID-360 纯 LIO 建图 | ✅ 可用 | 462 m 室外环线回环误差 1.73 m（0.37%）；1 km 高动态环线 70.5 m（6.75%） |
+| 抗长距离漂移（ZUPT / 退化检测 / 鲁棒参数） | ✅ 已内置 | 只治"静止零速"与退化方向，**治不了姿态误差沿航程积分** |
+| 定位层（相关匹配 + 局部子图 + 卡尔曼门控） | ✅ 可用 | 真实 bag 回放有效段 mean 0.09 m / p95 0.36 m / max 0.93 m，yaw 0.03° |
+| `z_mode=auto` z 策略 | ✅ 新默认 | 按地面网格质量自动选 ground/plane，v4 选 ground、z 已漂图退回 plane |
+| LOST 自恢复 + LIO 健康分层 | ✅ 新增 | 8 m 跳变：从"22 m 不收敛"变为"8.2 s 冻结 → 自动找回 → 15.1 s 收敛 <0.5 m" |
+| 回环检测 + 位姿图 PGO | ⚠️ 离线可用、不能接入 | PGO 数学与 ICP 正常，但 Scan Context 在本场景无区分度（见 §4.5 警告） |
+| 全局重定位（SC / FPFH） | ❌ 默认关闭 | 自相似场景必锁伪解，`lost_reloc_enable: false` |
+
+**一句话**：xy/yaw 定位已经可交付；**z 与长距离漂移的根因在上游 LIO**，只能靠重建图带地形、
+回环 PGO（需换更强的候选检索）、或 GPS 绝对参考解决。
 
 ```
 fast_livo2_ws/
 ├── src/
 │   ├── FAST-LIVO2/                  # hku-mars/FAST-LIVO2 (main) + MID-360 适配补丁
 │   │   ├── config/mid360_lio.yaml          # ★ MID-360 纯 LIO 参数
+│   │   ├── config/mid360_lio_robust.yaml   #   抗长距离漂移的鲁棒参数（ZUPT + 退化检测）
 │   │   ├── config/camera_no_cam.yaml       #   占位相机内参（vitik 加载器强制要求）
 │   │   ├── launch/mapping_mid360_lio.launch
 │   │   └── rviz_cfg/mid360_lio.rviz        #   去掉图像面板的 rviz 配置
+│   ├── lidar_localization/          # ★ 定位层（独立包，只订阅 LIO 产物，不改建图代码）
+│   │   ├── config/map_localizer.yaml       #   配准 + z_mode + LOST 恢复 + 门控参数
+│   │   ├── launch/                         #   localization / sim_localization / sim_replay
+│   │   └── scripts/map_localizer.py        #   先验地图配准 + 3-DOF 卡尔曼门控
 │   ├── livox_ros_driver2/           # Livox 官方 MID-360 驱动（ROS1 版）
 │   ├── rpg_vikit/                   # vikit_common / vikit_ros（FAST-LIVO2 依赖）
 │   └── CMakeLists.txt -> /opt/ros/noetic/share/catkin/cmake/toplevel.cmake
@@ -20,9 +42,24 @@ fast_livo2_ws/
 ├── scripts/
 │   ├── build.sh                     # 一键：编译 Sophus + catkin_make
 │   ├── run_mid360.sh                # 一键：起驱动 + 起建图
-│   └── record_bag.sh                # 录一段 MID-360 数据
+│   ├── record_bag.sh                # 录一段 MID-360 数据
+│   ├── loop_closure.py              # 离线回环检测 + 位姿图优化（Scan Context + ICP + LM）
+│   ├── loop_closure_node.py         # 在线回环后端（独立 ROS 节点，松耦合）
+│   ├── selftest_localization.sh     # 定位包离线自检（不需要 ROS/LIO）
+│   ├── repro_localization.sh        # 仿真回放回归用例（loop/drift/offset…）
+│   ├── repro_bag.sh + eval_bag.py   # 真实 bag 回放定位层 + ATE 评测
+│   └── sync_to_github.sh            # 同步到 GitHub 仓库
+├── docs/                            # 结果与交接文档（见下方"文档索引"）
+│   ├── 工作交接.md                  #   交接主文档（架构 / 参数 / 教训 / 改动清单）
+│   ├── 交接_定位.md                 #   定位层专项交接
+│   └── RESULTS_bag.md               #   真实 bag 回放评测结果与离线 PGO 验证
 └── README.md
 ```
+
+**文档索引**：README 讲"怎么用、怎么验证"；具体实测数字与踩坑记录在 `docs/`：
+`docs/工作交接.md`（总交接，§12 改动清单、§12A 2026-12-07 追加）、
+`docs/RESULTS_bag.md`（真实 bag 回放 ATE、离线回环 + PGO 可行性验证）、
+`docs/交接_定位.md`（定位层专项）。
 
 ## 1. 环境要求
 
@@ -426,6 +463,15 @@ python3 scripts/loop_closure.py --selftest-full   # 完整链路：合成场景+
 > 注意：位姿图**修不了尺度误差**，也修不了第一段的累积漂移（没有绝对参考，节点 0 就是基准）。
 > 它修的是"闭合处对不上"的那部分——也就是地图开叉、重影的关键来源。
 
+**本场景实测（2026-12-07）**：位姿图数学与 ICP 本身都正常（`--selftest` 通过，闭环残余
+1.426 m→0.178 m；用 xy 邻近提供回环假设时，8 圈 1118 m、真 z 漂移 −19.9 m 的数据上
+固定真值对 `|dz|` 中位 **3.98→0.78 m**、p90 **7.23→3.44 m**），但**候选检索这一环在本场景不成立**——
+Scan Context 无区分度，且 ICP 内点门限会系统性拒掉唯一能纠漂移的长基线回环。
+完整数据、失败模式与下一步见 `docs/RESULTS_bag.md` §4A / §4B。
+
+关键帧必须**累积 ±N 帧**再配准：单帧 MID-360 只 2~3k 点，ICP 内点 0.70、RMSE 0.27；
+累积 ±10 帧（0.3 m 体素）后内点 1.00、RMSE 0.076。单帧关键帧在室外基本过不了回环判据。
+
 ### 4.6 建图过程回放动画（可视化）
 
 ```bash
@@ -521,6 +567,17 @@ rosrun fast_livo loop_closure_node.py _out_dir:=$HOME/fast_livo2_ws/map/outdoor_
 > 想要"点云也被修正"，同时开 `KF_INTERVAL=15` 存关键帧，之后用离线版
 > `python3 scripts/loop_closure.py --dir map/<名字>` 按关键帧重投影，得到 `map_optimized.ply`。
 
+> **⚠️ 本场景实测限制（2026-12-07，详见 `docs/RESULTS_bag.md` §4A）**：本仓库的室外场景
+> 在水平极坐标栅格上**高度自相似**，Scan Context 无区分度（真回环对排名中位 62/162、
+> top-5 命中 0/62）。这意味着 4.5 / 4.7 的默认流水线（SC 提供候选）在本场景检出的"回环"
+> 很可能全是假回环——实测把 SC top-5 + ICP 的 316 条回环（真 0 条）喂给 PGO，真回访对
+> `dxy` 从 2.01 m **恶化到 19.14 m**。所以：
+> 1. 用之前**必须先看 `loop_closure_node.log` 里的回环对**，确认是真回环再采信；
+> 2. 想真正用起来，需要换成带 3D 几何校验的候选检索（STD / BTC / ScaLo 类），
+>    并让 ICP 判据按"漂移幅"分层（实测跨 10~20 m 漂移的真回环 inlier 仅 0.23，
+>    默认门限 0.55 会把它们全拒——而它们才是唯一能纠累积漂移的那批）；
+> 3. 更根本的是先降低上游 LIO 漂移（见 4.4），或用 GPS / 已知标靶做绝对参考。
+
 ## 5. 相对上游的改动
 
 改动集中在 `src/FAST-LIVO2`：
@@ -614,6 +671,24 @@ FAST-LIVO2 本体没问题，真正卡住的是「驱动源码比本机 SDK 新�
   `config/avia.yaml` 的值，并注释掉 `CMakeLists.txt` 里的 `-DUSE_LIVOX_ROS_DRIVER2`
   与 catkin 组件里的 `livox_ros_driver2`。
 
+**定位层（§9）常见问题**
+
+- **定位输出 z 一路往下掉 / 飘到几十米**：先看启动日志里 `z_mode` 选了哪个。
+  日志出现 `地面网格高低位差 XXX m 超过...自动退回 z_mode=plane` 说明**先验地图自身 z 已经漂了**，
+  先验地图不可用，只能在 `plane` 下保证 xy（z 要真修只能重建图）。若地图是起伏地形却选了
+  `plane`，把 `z_mode` 显式设为 `ground`。
+- **`LOST` 后一直不恢复 / 误差越拖越大**：确认 `recover_after_s > 0`。冻结期**完全跳过配准**
+  是设计行为（防止被坏观测拖走），`8 s` 后会自动用 `recover_range_m` 大窗找回；若 LIO 跳变
+  幅度超过 `recover_range_m`（默认 12 m），找回会失败并回到冻结——这时只能用 2D Pose 手动介入或 GPS。
+- **状态变成 `LIO_BAD`**：LIO 的 roll/pitch 超 `odom_sanity_rp_deg`(35°)，说明上游建图/LIO 已发散，
+  不是定位层问题。z 越界只会打软警告（`LIO z 已发散...置信度下降`），xy 仍可用。
+- **机器人停了定位还在跳**：`motion_gate`(0.1 m) 会在 IMU 无明显位移时冻结修正；
+  `motion_gate_max_still`(10 s) 后仍允许纠偏，避免停车永久不修正。
+- **`health=false` 但还在输出位姿**：`/localization/health` 只在 `TRACKING 且 lost=0` 时为 true；
+  位姿仍按 `T × T_cb` 输出，但控制器应据此降级/停车。
+- **改完参数怎么做回归**：跑 `bash scripts/repro_localization.sh`（仿真用例）或
+  `bash scripts/repro_bag.sh <bag> <map_dir>`（真实 bag）；两者都不需要真雷达。
+
 ## 7. 参考
 
 - FAST-LIVO2：<https://github.com/hku-mars/FAST-LIVO2>
@@ -663,6 +738,10 @@ run2 的轨迹是一个约 160 m × 120 m 的闭合大环，纯 LiDAR-惯性在�
   - `aft_mapped`：机体系，LIO 已发布 TF `camera_init -> aft_mapped`
   - 定位节点只发 TF `map -> camera_init`，机体系链路自动补齐：`map -> camera_init -> aft_mapped`
 - 核心变换 `T_map_camera_init` 近似常量（两套 LIO 会话原点差 + 漂移），ICP 直接估计它，预测值就是上一帧。
+- **相关匹配（`matcher: correlative`，默认）**：3-DOF 平移 + 航向的离散搜索后接点对面精配，
+  比单发 ICP 在自相似场景（沿路重复的立柱/立面/行道树）稳得多；`icp` / `open3d` 为可选项。
+- **局部子图**：只取当前预测位姿 `local_radius`（默认 60 m）内的地图点参与配准，
+  从结构上杜绝"大范围长距离跳变"。
 
 ### 9.2 配准与鲁棒性
 
@@ -670,8 +749,33 @@ run2 的轨迹是一个约 160 m × 120 m 的闭合大环，纯 LiDAR-惯性在�
 - **yaw 搜索（每帧都开）**：粗配准阶段在 ±35° 内以 5° 步长搜航向、取内点率最高者。
   实测单发 Umeyama 在自相似结构上连 2° 航向误差都会掉进伪极小，yaw 搜索能稳定拉回来；
   RViz 2D Pose Estimate 的"位置点对、朝向差二三十度"重定位也靠它。
-- **拒跳变**：跟踪时单帧 ICP 结果与上一帧平移 >3 m 或旋转 >30° 判为异常、保持上一帧
+- **拒跳变**：跟踪时单帧配准结果与上一帧平移 >3 m 或旋转 >30° 判为异常、保持上一帧
   （自相似地图上偶尔会锁到"结构相同、位置错开"的伪极小，靠这层兜底 + LIO 连续驱动）。
+  自动重定位还有一层更严的 `max_reloc_jump`（30 m）/ `max_reloc_jump_yaw`（60°）：
+  超限就拒绝并冻结 `T`；**手动 2D Pose 不受此限**。
+- **3-DOF 卡尔曼门控（`PoseFilter3DOF`）**：配准修正量 `(x, y, yaw)` 走随机游走模型，
+  用新息马氏距离门控，避免坏观测把好位姿修坏。门控**拒绝**时不再累加 `lost_count`、
+  也不升级为 ±5 m 大窗重定位，而是 `soften()` 放大 P（上限 `P=1.0`）逐帧放宽门限；
+  这是自相似场景不被大窗伪解拽走的关键。
+- **z 策略 `z_mode`**（本轮重点）：3-DOF 里 z 不是配准自由度，**但打分是 3D 最近邻距离**，
+  z 错了 xy/yaw 会一起崩（实测 z 偏 2 m → 配准 yaw 偏 +1.0°、inlier 0.98→0.21）。
+  - `auto`（默认）：启动时建地面网格，用两个物理判据选型——地面网格高低位差
+    ≤ `ground_spread_max`(30 m) 且派生雷达对地高度 ≤ `sensor_height_max`(5 m) → 选 `ground`，
+    否则 `logerr` 说明原因并退回 `plane`。
+  - `ground`：机体系高度 = 地面网格高度 + 雷达对地高度，跟随地形起伏（要求先验地图 z 自洽）。
+  - `plane`：机体系 z 恒为 `plane_z`，只适合真正平坦的场地（在起伏地形上会线性累积误差）。
+  - 实测 `map_1119_yjh_v4`（地面位差 12.4 m）选 `ground`，
+    `map/loc_robust_1123_222906`（位差 220 m，图 z 已漂）报错退回 `plane`。
+- **LOST 自恢复状态机**：连续 LOST 超过 `lost_freeze_after`(5) 帧 → **冻结 T 并完全跳过配准**
+  （冻结期提前 `publish+return`，省 CPU 且不被坏观测拖走）；冻结满 `recover_after_s`(8 s) 后
+  自动开一次 `recover_range_m`(12 m) 大窗找回，找回期 `prior_weight=0`、`prefer_init=False`、
+  精配只解 xy、yaw 只用小窗（`recover_yaw_range=5°`），最多重试 `recover_max_step` 个周期。
+  实测注入 8 m LIO 跳变：改前误差涨到 22 m 不收敛；改后冻结 8.2 s → 自动找回 → 15.1 s 收敛到 <0.5 m。
+- **LIO 健康分层（`odom_sanity`）**：roll/pitch 越界（>35°）= 硬失败 → 状态 `LIO_BAD`、`health=false`、
+  停止配准；**z 越界（|z|>60 m）只打软警告**，照常配准（实测 LIO z 漂到 −60 m 时 xy 定位误差仍 0.06 m）。
+  这样能区分"LIO 坏了"与"定位层坏了"，不会把 xy 仍可用的整段白白判成失败。
+- **健康输出**：`/localization/health`（Bool）+ status 里的 `health` 字段，TRACKING 且 lost=0 才为 true，
+  供控制器降级/停车。
 - **扫描降采样**：实时点云按 0.25 m 体素降采样后再配准，控制 ICP 计算量。
 
 ### 9.3 自检（离线，不依赖 ROS）
@@ -704,14 +808,21 @@ roslaunch lidar_localization localization.launch \
 | --- | --- | --- |
 | M1 | 先验地图加载 + KD-tree + 单帧 ICP | ✅ 完成 |
 | M2 | 在线跟踪 + RViz 叠加 + yaw 搜索重定位 + 拒跳变 | ✅ 完成 |
-| M3 | IMU 连续性 / 退化方向检测（空旷区、沿路退化） | ⬜ 待做 |
-| M4 | Scan Context 全局重定位（位置也大偏差时） | ⬜ 待做 |
-| M5 | 闭环 ATE 评测（与真值比对定位精度） | ⬜ 待做 |
+| M3 | 相关匹配（3-DOF）+ 局部子图 + 卡尔曼门控 + 运动门控 | ✅ 完成 |
+| M4 | z 策略 `z_mode=auto/ground/plane` + LIO 健康分层 + LOST 自恢复 | ✅ 完成 |
+| M5 | Scan Context 全局重定位（位置也大偏差时） | ❌ 实测不可用（见下） |
+| M6 | 闭环 ATE 评测（真实 bag 回放） | ✅ 完成（`docs/RESULTS_bag.md`） |
 
 **已知边界（重要）**：单帧点云 ICP 在自相似结构（走廊/房间/沿路重复立柱）上有本质局限——
 旋转能收敛、平移会锁到"结构相同、位置错开"的伪极小（实测 `route_robust`、`map_1116_yjh4` 的部分
-视点平移误差 1~2 m）。这不是 bug，是点云 ICP 的通病；靠 M3 的时间连续性 + M4 的更大范围上下文消歧。
-M1/M2 的"完成"指代码 + 离线自检；在线实跑还需起真实 LIO 后用 §9.4 验证。
+视点平移误差 1~2 m）。这不是 bug，是点云 ICP 的通病。本仓库的应对：
+相关匹配（离散搜索不易落局部极小）+ 局部子图（不许远跳）+ 卡尔曼门控（拒绝后只放宽 P，
+不升级大窗重定位）+ 时间连续性。
+
+**Scan Context 在本场景不可用的实测依据**（详见 `docs/RESULTS_bag.md` §4A）：室外道路在水平
+极坐标栅格上高度自相似（路面/行道树/立面沿路重复），真回环对在 SC 排名中位 62/162、top-5 内
+0/62；换 6 种描述子、把点数从 21k 加到 137k 全部失效（top-1 命中 2~4%）。所以
+`scan_context_db` 默认留空、`lost_reloc_enable` 默认关闭——**不要因为它"看起来是标准 PA 流水线"就打开**。
 
 ### 9.6 仿真模式（无真雷达）
 
@@ -735,4 +846,36 @@ roslaunch lidar_localization sim_localization.launch \
 `--radius`（圆半径，默认 5 m）、`--n-pose`（帧数）、`--hz`（速率）、
 `--offset-yaw/--offset-xyz`（注入的偏移）、`--init-err`（初始位姿注入误差）。
 
+### 9.7 真实回放回归 + bag 回放评测
 
+两条互补的验证路径，**都不需要真雷达**：
+
+**(a) 地图上的仿真回放**（`sim_replay.launch` + `scripts/repro_localization.sh`）：用真实建图
+关键帧/轨迹回放，按 `loop / drift / offset / loopoffset / jump` 等用例注入漂移或起始误差，
+输出逐帧 ATE CSV。适合改完参数做回归。
+
+```bash
+bash scripts/repro_localization.sh              # baseline + render + jump（约 4 分钟）
+bash scripts/repro_localization.sh loop         # 完整闭环
+bash scripts/repro_localization.sh offset       # 起始故意偏 3m/3°，看绿线收敛
+# 只跑一个；可用 z_mode / plane_z 参数对比 plane vs ground
+roslaunch lidar_localization sim_replay.launch map_dir:=map/map_1119_yjh_v4 \
+    prior_map:=$PWD/map/map_1119_yjh_v4/all_downsampled_points.pcd \
+    scan_mode:=render max_frames:=300 z_mode:=plane
+```
+
+**(b) 真实 bag 回放 + ATE 评测**（`scripts/repro_bag.sh` + `scripts/eval_bag.py`）：只回放 bag
+里的 `/cloud_registered` + `/aft_mapped_to_init`（丢弃原 `/tf`、`/initialpose`），用地图
+`lidar_poses.txt` 生成干净初值，对比"原 bag 里的定位 T"与"新定位层"的 ATE。
+
+```bash
+# 同会话（z_mode 默认 auto；要对比可加 Z_MODE=plane）
+bash scripts/repro_bag.sh loc_robust.bag map/loc_robust_1123_222906 /tmp/bag_new time 2
+# 跨会话（用地图第一帧做初值）
+INIT_FIRST=1 bash scripts/repro_bag.sh loc_layer.bag4.bag map/map_1119_yjh_v4 /tmp/bag4 spatial 2
+```
+
+实测结论见 `docs/RESULTS_bag.md`：同会话有效段（1143 帧 / 114.2 s）位置 **mean 0.09 m、
+median 0.035、p95 0.36、max 0.93**、yaw **0.03°**、误差 >1 m **0 帧**；同 `z_mode=ground`
+的基线（`761e0d7`）smooth 航向最大 44.03°。**注意**：同会话的"真值"是同一场 LIO 的
+`lidar_poses`，不是独立 RTK，所以这组数字是"回归/集成验证通过"，不代表真实场景 0.09 m。

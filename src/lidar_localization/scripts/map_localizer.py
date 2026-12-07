@@ -229,6 +229,43 @@ def _yaw_deg(T):
     return math.degrees(yaw_of(T))
 
 
+def _roll_pitch_deg(T):
+    """从旋转矩阵取 roll/pitch（deg），用于判断 LIO 姿态是否已经崩了。"""
+    r = T[:3, :3]
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, -r[2, 0]))))
+    roll = math.degrees(math.atan2(r[2, 1], r[2, 2]))
+    return roll, pitch
+
+
+def odom_sanity(T_cb, abs_z, max_rp_deg):
+    """LIO 里程合理性检查。T_cb = T_camera_init_body（LIO 世界系里的机体系位姿）。
+
+    动机：LIO 在长期无绝对参考时会慢慢发散（实测 z 漂到 -298m / -667884m，
+    roll/pitch 漂到 20°/29°）。这种时候地图配准注定失败，继续尝试只会空耗 CPU、
+    并把"定位层坏了"的结论误扣在配准头上。
+
+    返回 (ok, reason, z_suspect)。语义分层（实测依据）：
+      - roll/pitch 越界 = 硬失败（ok=False）。姿态崩了，T×T_cb 的水平投影也崩，
+        配准没有任何意义。
+      - z 越界 = 软警告（z_suspect=True，但 ok 仍为 True）。3-DOF 定位里 xy/yaw
+        只依赖 T_cb 的 xy 分量，z 完全不参与配准（plane/ground 模式还会直接把它
+        覆盖掉）。实测 loc_robust.bag：LIO z 已漂到 -60m 时，xy 定位误差仍是 0.06m。
+        所以 z 只用于提示"LIO 不可信"，不该阻止配准——否则会把好段白白判死。
+
+    阈值：roll/pitch 35°（车顶雷达正常起停到 15~17°，本仓库地图实测），
+    z 60m（室外路线不该到几十米，且实测该 bag 的 z 漂移约 -0.09 m/m 航程）。
+    """
+    if T_cb is None:
+        return False, "no_odom", False
+    z = float(T_cb[2, 3])
+    roll, pitch = _roll_pitch_deg(T_cb)
+    if abs(roll) > max_rp_deg or abs(pitch) > max_rp_deg:
+        return False, "odom_rp=%.0f/%.0f>%.0f" % (roll, pitch, max_rp_deg), False
+    if abs(z) > abs_z:
+        return True, "odom_z=%.1f>%.0f" % (z, abs_z), True
+    return True, "", False
+
+
 def _cands_agree(Ts, max_dist, max_deg):
     """一组候选位姿是否两两一致（用于首帧重定位的连续确认）。"""
     if len(Ts) < 2:
@@ -241,6 +278,18 @@ def _cands_agree(Ts, max_dist, max_deg):
     ref = yaws[0]
     diff = (yaws - ref + 180.0) % 360.0 - 180.0
     return float(np.max(np.abs(diff))) <= max_deg
+
+
+def _jump_of(T_old, T_new):
+    """返回 (dxy, dyaw_deg)：新位姿相对旧位姿的水平平移(m) 与航向差(度)。
+
+    注意 rot_angle_deg() 返回的就是「度」，不要再套 math.degrees()
+    （套了等于把 60° 阈值压成 1.05°，任何 >1° 的合法修正都会被拒）。
+    自动重定位的"跳太远"判定只看 xy+yaw：3-DOF 约束下 z 不是配准自由度，
+    用 3D 距离会把 LIO 的 z 抖动误判成跳变。"""
+    dxy = float(np.linalg.norm(np.asarray(T_new)[:2, 3] - np.asarray(T_old)[:2, 3]))
+    dyaw = rot_angle_deg(t_inverse(T_old) @ T_new)
+    return dxy, float(dyaw)
 
 
 def _median_pose(Ts):
@@ -289,9 +338,15 @@ class GroundGrid(object):
                     grid[int(k) // self.ny, int(k) % self.ny] = np.percentile(
                         zs[s:s + c], percentile)
         self.grid = grid
+        self.n_cells = int(np.isfinite(grid).sum())
         finite = grid[np.isfinite(grid)]
         self.default = float(np.median(finite)) if len(finite) else 0.0
         self.z_low = float(np.percentile(finite, 2)) if len(finite) else 0.0
+        # 地面网格的高低位差：z 自洽的地图这条应该只有几米（v4 实测 ~4.5m，路线有起伏）；
+        # 若差出几十上百米，说明先验地图自身的 z 已随航程漂走（实测 loc_robust 图
+        # 地面从 −5m 漂到 −300m，spread≈240m），此时"局部地面"毫无意义。
+        self.z_spread = (float(np.percentile(finite, 98) - np.percentile(finite, 2))
+                         if len(finite) else 0.0)
 
     def z_at(self, x, y, max_rad=4):
         ix = int(math.floor((x - self.x0) / self.res))
@@ -353,10 +408,19 @@ def _apply_z(T, T_cb, z_frozen, ground, sensor_height, z_mode, map_sensor_z, pla
 class PoseFilter3DOF(object):
     """3 自由度 (x, y, yaw) 卡尔曼滤波，门控配准修正。
 
-    状态 = 配准修正量（T_map_camera_init 的 x/y/yaw），随机游走（缓慢吸收 LIO 漂移）。
+    状态 = 配准修正量（T_map_camera_init 的 x/y/yaw），随机游走（吸收 LIO 漂移）。
     用"新息马氏距离"做门控：ICP 提出的修正与当前估计差太远就拒绝（避免"把好的修坏"），
-    同时马氏距离本身也是健康度指标（持续偏大 = 已坏，触发重定位）。"""
-    def __init__(self, x0, q_trans=1e-4, q_yaw=1e-2, gate=9.0):
+    同时马氏距离本身也是健康度指标（持续偏大 = 已坏，触发重定位）。
+
+    q_trans 必须与"LIO 漂移速率"匹配，不能取 1e-4 这种纯数值防零。
+    稳态增益 K≈q/(q+r)（r=rms²≈0.02），滞后 = 每周期漂移步长 / K：
+      q=1e-4 → K=0.064 → 车速 10m/s、配准 2Hz（0.05m/周期）时滞后 0.78m，
+                超过门控 3σ 门限（≈0.42m）→ 每帧都被拒 → 误判丢失/误触发重定位。
+      q=2e-3 → K=0.257 → 滞后 0.19m，门控仍能拦住米级伪解（那是 3~5 m）。
+    实测（drift randomwalk/smooth 各 300 帧）：q=1e-4 时门控反复拒绝，
+    300 帧只剩 260 帧、末段残差 5.76m；调大后门控几乎不再误拒。
+    """
+    def __init__(self, x0, q_trans=2e-3, q_yaw=5e-2, gate=9.0):
         self.x = np.array(x0, dtype=float)   # [tx, ty, yaw_deg]
         self.P = np.eye(3) * 1.0             # 初始不确定度大，先信观测
         self.Q = np.diag([q_trans, q_trans, q_yaw])
@@ -377,6 +441,22 @@ class PoseFilter3DOF(object):
         self.x = self.x + K @ nu
         self.P = (np.eye(3) - K) @ P_pred
         return True
+
+    def soften(self, factor=4.0, p_max=1.0):
+        """门控拒绝后放大过程不确定度（有上限），让下一帧的 3σ 门限变宽。
+
+        这是标准的自适应 KF 处理：单次拒绝说明"模型预测在这一帧不可靠"，
+        但它本身不足以判定"观测坏"。连续拒绝时如果不放宽门限，滤波器会一直
+        滞后于 LIO 漂移，永远追不上。
+
+        上限 p_max 很关键：3σ 门限 ≈ 3·sqrt(P+R)，把 P 限制在 1.0 量级可让
+        门限放宽到 ~3m，正好覆盖 LIO 的真实漂移量级，同时仍能拦住米级伪解
+        （实测自相似走廊里 ±5m 重定位窗会锁到 y 偏 8.7m 的伪极小）。"""
+        self.P = self.P * float(factor)
+        lim = float(p_max)
+        if lim > 0.0:
+            for i in range(self.P.shape[0]):
+                self.P[i, i] = min(self.P[i, i], lim)
 
 
 def _inlier_ratio(src, tree, T, dist):
@@ -527,11 +607,17 @@ def correlative_align(src, map_pts, tree, T0, range_m=1.0, step_m=0.5,
 def correlative_multiscale_align(src, map_pts, map_normals, tree, T0,
                                  corr=(1.0, 0.5), corr_yaw=(5.0, 2.5),
                                  fine=(0.4, 30), constrain_3dof=False,
-                                 prior_weight=0.0, prefer_init=False, init_margin=0.15):
+                                 prior_weight=0.0, prefer_init=False, init_margin=0.15,
+                                 fine_dof=None):
     """相关粗配 + 点对面精配。
 
     prefer_init=True（首帧/重定位）时：只有搜索分数比 T0 自身高出一个 margin，
     才允许改用搜索结果；否则保留初值，避免把可信的手动/全局初值搜到伪极小。
+
+    fine_dof：覆盖精配的自由度。默认按 constrain_3dof 决定（3-DOF 时为 x/y/yaw）。
+    LOST 找回阶段传 (3, 4)（只解平移），原因见 on_scan 里的注释：
+    点对面精配里的 yaw 是完全自由的，长直走廊对 yaw 约束极弱，几十次迭代足以把
+    航向滑走几十度、锁到"结构一样但朝向错开"的伪极小上（实测偏 40°、inlier 仍 0.78）。
     """
     Tcorr, score, score0, off = correlative_align(
         src, map_pts, tree, T0,
@@ -540,9 +626,9 @@ def correlative_multiscale_align(src, map_pts, map_normals, tree, T0,
         prior_weight=prior_weight)
     if prefer_init and score < score0 * (1.0 + init_margin):
         Tcorr = T0
+    dof = fine_dof if fine_dof is not None else ((2, 3, 4) if constrain_3dof else None)
     T, inlier, rms = point_to_plane(src, map_pts, map_normals, tree, Tcorr,
-                                    max_dist=fine[0], iters=fine[1],
-                                    dof=(2, 3, 4) if constrain_3dof else None)
+                                    max_dist=fine[0], iters=fine[1], dof=dof)
     return T, inlier, rms, score, score0
 
 
@@ -842,12 +928,14 @@ def main():
     lost_sc_thresh = rospy.get_param("~lost_sc_thresh", 10)
     match_hz = rospy.get_param("~match_hz", 1.0)
     constrain_3dof = rospy.get_param("~constrain_3dof", True)
-    z_mode = str(rospy.get_param("~z_mode", "anchor"))
+    z_mode = str(rospy.get_param("~z_mode", "auto"))
     map_sensor_z = float(rospy.get_param("~map_sensor_z", 0.0))
     plane_z = float(rospy.get_param("~plane_z", 0.0))
     project_output_3dof = bool(rospy.get_param("~project_output_3dof", True))
     sensor_height = float(rospy.get_param("~sensor_height", 0.0))
     ground_grid_res = float(rospy.get_param("~ground_grid_res", 1.0))
+    ground_spread_max = float(rospy.get_param("~ground_spread_max", 30.0))
+    sensor_height_max = float(rospy.get_param("~sensor_height_max", 5.0))
     filter_ground = rospy.get_param("~filter_ground", False)
     ground_nz_thresh = rospy.get_param("~ground_nz_thresh", 0.7)
     filter_flat = rospy.get_param("~filter_flat", False)
@@ -874,8 +962,28 @@ def main():
     reloc_max_tries = int(rospy.get_param("~reloc_max_tries", 6))
     reloc_init_margin = rospy.get_param("~reloc_init_margin", 0.15)
     max_reloc_jump = float(rospy.get_param("~max_reloc_jump", 30.0))
+    max_reloc_jump_yaw = float(rospy.get_param("~max_reloc_jump_yaw", 60.0))
     lost_freeze_after = int(rospy.get_param("~lost_freeze_after", 5))
     lost_reloc_enable = bool(rospy.get_param("~lost_reloc_enable", False))
+    # ---- LOST 恢复（本仓库新增）----
+    # 旧逻辑：lost_count 一旦超过 lost_freeze_after 就冻结 T 且永不恢复（lost_reloc_enable
+    # 默认 false），LIO 一旦跳 8m 就"永久 LOST"。这里改成"冻结一段时间后重新尝试找回"：
+    #   recover_after_s : 冻结持续多少秒后自动再开一次找回（0=关闭，保持旧行为）
+    #   recover_range_m : 找回时用的相关匹配平移半径(m)，默认覆盖常见 LIO 跳变
+    #   recover_max_step: 找回一次最多重试多少个配准周期（用完回到冻结，避免空耗 CPU）
+    #   odom_sanity_*   : LIO 自身合理性检查（z / roll-pitch 越界判为 LIO 坏了）
+    recover_after_s = float(rospy.get_param("~recover_after_s", 8.0))
+    recover_range_m = float(rospy.get_param("~recover_range_m", 12.0))
+    recover_max_step = int(rospy.get_param("~recover_max_step", 20))
+    # 找回阶段的 yaw 搜索半径(deg)。为什么明显小于 corr_reloc_yaw_range(15)：
+    # T_map_camera_init 在本架构里近似常量，LIO 世界系跳变是纯刚性平移，
+    # 找回应主要改 T 的平移、yaw 只该有配准残差。放宽 yaw 会让搜索锁到
+    # "结构相同、朝向错开"的伪极小（实测在长直走廊上偏 40°、inlier 仍有 0.78，
+    # 靠 inlier 和 reloc_confirm 都拦不住）。
+    recover_yaw_range = float(rospy.get_param("~recover_yaw_range", 5.0))
+    odom_sanity_enable = bool(rospy.get_param("~odom_sanity_enable", True))
+    odom_sanity_abs_z = float(rospy.get_param("~odom_sanity_abs_z", 60.0))
+    odom_sanity_rp_deg = float(rospy.get_param("~odom_sanity_rp_deg", 35.0))
     global_reloc_enable = bool(rospy.get_param("~global_reloc_enable", True))
     sc_min_dist = rospy.get_param("~sc_min_dist", 0.45)
     reloc_method = rospy.get_param("~reloc_method", "scan_context")
@@ -893,7 +1001,10 @@ def main():
              "reject_streak": 0, "match_T_cb": None, "motion": 0.0,
              "odom_buf": [], "ready": False, "reloc_cand": [], "reloc_tries": 0,
              "still_since": None, "score": 0.0, "score0": 0.0,
-             "first_source": None, "T_valid": False, "health": True}
+             "first_source": None, "T_valid": False, "health": True,
+             # ---- LOST 恢复 / LIO 健康 ----
+             "frozen_since": None, "recover_left": 0, "odom_bad": False,
+             "odom_bad_reason": ""}
     tfb = tf2_ros.TransformBroadcaster()
 
     def send_tf(stamp):
@@ -932,18 +1043,53 @@ def main():
 
     # z 策略（必须在 filter_ground 删地面点之前决定是否建地面网格）
     ground_grid = None
+    if z_mode == "auto":
+        z_mode = "ground"   # 先按 ground 试建地面网格，下面按实测质量决定是否退回 plane
+        auto_pick = True
+    else:
+        auto_pick = False
     if z_mode == "ground":
         ground_grid = GroundGrid(map_pts, map_normals, res=ground_grid_res,
                                  nz=ground_nz_thresh)
-        if sensor_height <= 0.0:
+        rospy.loginfo("[map_localizer] 地面网格：格 %d 个，z 低分位 %.1f 中位 %.1f 高低位差 %.1f，"
+                      "栅格 %.1f m", ground_grid.n_cells, ground_grid.z_low,
+                      ground_grid.default, ground_grid.z_spread, ground_grid_res)
+        auto_h = sensor_height <= 0.0
+        if auto_h:
             # 用地面网格的低分位（最底层的道路）反推雷达高度；起点格子可能是结构物，不用 (0,0)
             sensor_height = -ground_grid.z_low
-        rospy.loginfo("[map_localizer] z 模式 ground：雷达对地高度 %.2f m（地面低分位 %.2f m，"
-                      "栅格 %.1f m）", sensor_height, ground_grid.z_low, ground_grid_res)
-    elif z_mode == "plane":
+        rospy.loginfo("[map_localizer] z 模式 ground：雷达对地高度 %.2f m（%s，地面低分位 %.2f m）",
+                      sensor_height, "自动" if auto_h else "参数指定", ground_grid.z_low)
+        # 防呆：车顶雷达对地高度物理上只有 0.3~5m。如果派生出的高度远大于此，说明**先验地图
+        # 自身的 z 已经漂了**（实测 loc_robust_1123_222906 的 z 漂到 -300m，地面 2% 分位
+        # -246m → 高度 220m），此时 ground 模式会把 T_z 抬到 200m 外：局部子图取空、
+        # inlier 恒为 0、整段彻底 LOST（实测 TRACKING 0 帧）。
+        # 另外注意：相关匹配虽然只搜索 x/y/yaw，但打分是 3D 最近邻距离，z 错了评分一样崩，
+        # 所以 ground 的 z 一旦不可信，xy 配准会一起废——不能只当"z 差点"处理。
+        # 这两种情况下 ground 和 plane 都不成立（z 要真修只能重建图），但至少不能让 ground
+        # 把 xy 配准一起带崩，所以自动退回 plane（恒定机体系高度）并明确报错。
+        bad_height = sensor_height > sensor_height_max
+        bad_spread = ground_grid.z_spread > ground_spread_max
+        if bad_height or bad_spread:
+            rospy.logerr("[map_localizer] 先验地图 z 不可信（%s）→ ground 模式不可用，"
+                         "自动退回 z_mode=plane（机体系 z 恒定 %.1f）。"
+                         "要真正修 z，需重建 z 自洽的先验地图",
+                         ("雷达对地高度 %.1f m 不合理（车顶 0.3~5m，地面低分位 %.1f，中位 %.1f）"
+                          % (sensor_height, ground_grid.z_low, ground_grid.default))
+                         if bad_height else
+                         ("地面网格高低位差 %.1f m > %.1f m，局部地面随航程漂移（v4 正常图 ~4.5m）"
+                          % (ground_grid.z_spread, ground_spread_max)),
+                         plane_z)
+            z_mode = "plane"
+        elif auto_pick:
+            rospy.loginfo("[map_localizer] z_mode=auto → 选用 ground（地面网格高低位差 %.1f m ≤ %.1f、"
+                          "雷达对地高度 %.2f m ≤ %.1f 均在合理范围）",
+                          ground_grid.z_spread, ground_spread_max,
+                          sensor_height, sensor_height_max)
+    if z_mode == "plane":
         rospy.loginfo("[map_localizer] z 模式 plane：机体系 z 恒为 %.2f m"
                       "（每帧 T_z=plane_z-T_cb.z，屏蔽 LIO z 漂移）", plane_z)
-    else:
+    elif z_mode == "anchor":
         rospy.loginfo("[map_localizer] z 模式 anchor：首次初始化定住 T_z=%.2f - T_cb.z，"
                       "之后跟踪/重定位保持同一高度偏置（2D Pose 的 z 不参与）", map_sensor_z)
 
@@ -1041,6 +1187,11 @@ def main():
         state["first_source"] = "init"   # 手动 2D Pose：允许大跳变，不受 max_reloc_jump 限制
         state["reloc_cand"] = []
         state["reloc_tries"] = 0
+        # 手动介入 = 人为重置丢失状态：清掉冻结/找回额度，否则状态机可能仍停在冻结
+        state["lost_count"] = 0
+        state["frozen_since"] = None
+        state["recover_left"] = 0
+        state["reject_streak"] = 0
         state["label"] = "RELOC" if reloc_confirm > 1 else "TRACKING"
         _try_apply_init()
         send_tf(rospy.Time.now())   # 给完初始位姿立刻更新 TF，RViz 立即看到
@@ -1060,16 +1211,32 @@ def main():
         _try_apply_init()
 
     def lookup_odom(stamp):
-        """取与扫描同一时刻的里程（避免 on_scan 用"最新"odom 导致输出滞后一帧）。"""
+        """取与扫描同一时刻的里程（避免 on_scan 用"最新"odom 导致输出滞后一帧）。
+
+        必须搜全缓冲，不能只看最近 20 条：大地图上配准 + 局部子图构建会让节点落后
+        实时 2~2.5s（实测 map_1119_yjh_v4），此时 buf[-20:]（10Hz 下只有 2s）里
+        根本没有该扫描对应的里程，旧实现会退回 buf[-1]（"最新里程"），
+        于是把 2s 之后的位姿贴上旧时间戳发出去 → 尾部出现 10m 级周期性尖峰
+        （tp3/tp5 的 365/370/376 帧，T 一直是对的，错的是配对的 T_cb）。
+        超出容差时也只接受"不晚于扫描"的历史里程，绝不拿未来里程顶替。
+        """
         buf = state["odom_buf"]
         if not buf:
             return state["T_cb"]
         ts = stamp.to_sec()
-        recent = buf[-20:]
-        best = min(recent, key=lambda b: abs(b[0] - ts))
+        best = min(buf, key=lambda b: abs(b[0] - ts))
         if abs(best[0] - ts) <= odom_max_dt:
             return best[1]
-        return buf[-1][1]
+        older = [b for b in buf if b[0] <= ts]
+        if older:
+            rospy.logwarn_throttle(5.0,
+                "[map_localizer] 里程与扫描时间差 %.2fs > %.2fs，退用最近的历史里程"
+                "（处理落后于实时）", ts - older[-1][0], odom_max_dt)
+            return older[-1][1]
+        rospy.logwarn_throttle(5.0,
+            "[map_localizer] 里程缓冲里没有早于扫描的样本（时间差 %.2fs），"
+            "用最早一条兜底", best[0] - ts)
+        return buf[0][1]
 
     def try_scan_context(pts, T_cb):
         """用 Scan Context 全局检索当前扫描的粗位姿，命中则更新 state["T"]。"""
@@ -1119,6 +1286,46 @@ def main():
         if len(pts) < 100:
             return
         T_cb = lookup_odom(msg.header.stamp)
+        # LIO 自身合理性检查（详见 odom_sanity 的 docstring）：
+        #   roll/pitch 越界 → 硬失败，停止配准（姿态崩了，配准无意义）
+        #   z 越界        → 软警告，照常配准（3-DOF 里 xy/yaw 不依赖 z；
+        #                   实测 LIO z 漂到 -60m 时 xy 定位误差仍 0.06m）
+        # 这样才不会把"LIO 发散但 xy 仍可用"的整段白白判成失败。
+        if odom_sanity_enable:
+            ok, why, z_suspect = odom_sanity(T_cb, odom_sanity_abs_z, odom_sanity_rp_deg)
+            if z_suspect and not state["odom_bad"]:
+                rospy.logwarn_throttle(10.0,
+                    "[map_localizer] LIO z 已发散（%s）→ 置信度下降；"
+                    "3-DOF 定位仍可用，z 由 z_mode=%s 接管", why, z_mode if state["have"] else "-")
+            if not ok and state["have"]:
+                if not state["odom_bad"]:
+                    rospy.logerr("[map_localizer] LIO 姿态不可用（%s）→ 停止配准，"
+                                 "等 LIO 恢复（当前位姿不可信）", why)
+                state["odom_bad"] = True
+                state["odom_bad_reason"] = why
+                state["label"] = "LIO_BAD"
+                state["health"] = False
+                state["lost_count"] += 1
+                # 冻结 LOST 状态机：LIO 坏的时候不该继续消耗"找回额度"，也不该把
+                # LIO 坏的时长算成"已冻结时长"（否则 LIO 一恢复就立刻拿坏里程去
+                # 大窗口找回）。这里清干净，LIO 恢复后从"LOST → 冻结"重新开始计时。
+                state["first"] = False
+                state["first_source"] = None
+                state["reloc_cand"] = []
+                state["reloc_tries"] = 0
+                state["recover_left"] = 0
+                state["frozen_since"] = None
+                publish(msg.header.stamp, pts, T_cb)
+                return
+            elif not ok:
+                # 还没有初值时也不该拿坏里程去做全局重定位
+                rospy.logwarn_throttle(5.0, "[map_localizer] LIO 姿态不可用（%s），等其恢复", why)
+                return
+            elif state["odom_bad"]:
+                rospy.logwarn("[map_localizer] LIO 姿态恢复（%s）→ 重新尝试配准",
+                              state["odom_bad_reason"] or "ok")
+                state["odom_bad"] = False
+                state["odom_bad_reason"] = ""
         # 每帧按 z_mode 处理 z：anchor 保持 T_z；plane 令机体系 z 恒为 plane_z；
         # ground 令 z=地面+雷达高度。plane/anchor 都能屏蔽 LIO 的 z 漂移。
         state["T"], state["z_frozen"] = _apply_z(
@@ -1156,6 +1363,39 @@ def main():
         now = msg.header.stamp.to_sec()
         if state["last_match"] is None or now - state["last_match"] >= 1.0 / match_hz:
             state["last_match"] = now
+            # ---- LOST 统一状态机（本仓库新增）----
+            # 之前冻结/找回逻辑写在"KF 门控拒绝"分支里，而 LIO 跳变时实际走的是
+            # "inlier < lost_inlier" 分支（误差远大于跟踪窗口 → inlier 只有 0.1~0.2），
+            # 那段代码永远执行不到 → lost_count 只增不减、永久 LOST；而且冻结期间仍然
+            # 每周期照常配准，坏观测会把 T 一点点拖走（实测误差从 8m 涨到 22m）。
+            # 现在放在配准周期最前面，与后面走哪一支无关：
+            #   冻结期：完全跳过配准（省 CPU，也防止 T 被坏观测污染）
+            #   冻结满 recover_after_s 秒：自动开一次 recover_range_m 大窗口找回
+            if (not state["first"] and state["recover_left"] <= 0
+                    and state["lost_count"] >= lost_freeze_after):
+                if state["frozen_since"] is None:
+                    state["frozen_since"] = now
+                frozen_for = now - state["frozen_since"]
+                if recover_after_s > 0.0 and frozen_for >= recover_after_s:
+                    state["recover_left"] = max(1, recover_max_step)
+                    state["first"] = True
+                    state["first_source"] = "recover"
+                    state["reloc_cand"] = []
+                    state["reloc_tries"] = 0
+                    state["reject_streak"] = 0
+                    state["lost_count"] = 0
+                    state["frozen_since"] = None
+                    rospy.logwarn("[map_localizer] 已冻结 %.1fs → 启动找回"
+                                  "（±%.1fm 相关匹配，最多 %d 个周期）",
+                                  frozen_for, recover_range_m, max(1, recover_max_step))
+                else:
+                    state["label"] = "LOST"
+                    state["health"] = False
+                    rospy.logwarn_throttle(5.0,
+                        "[map_localizer] LOST 冻结中（已 %.1fs，%.0fs 后自动找回）",
+                        frozen_for, max(0.0, recover_after_s - frozen_for))
+                    publish(msg.header.stamp, pts, T_cb)
+                    return
             # 局部子图匹配（核心）：只取当前预测位姿附近 local_radius 内的全局点做配准，
             # 从根本上杜绝"大范围长距离跳变"——配准只能在附近做微调。
             local_pts, local_normals, local_tree = map_pts, map_normals, tree
@@ -1194,7 +1434,10 @@ def main():
             if len(pts_match) > 10000:                  # 极端大扫描才截断，固定截断避免随机性
                 pts_match = pts_match[:10000]
             # 先验惩罚权重按"等效点数"给：score 是对 ≤400 个点求和，别用绝对值写死
+            # 找回阶段要主动跳开旧位姿，先验惩罚会反向抑制正确的远距离解 → 置 0
             prior_weight = corr_prior * min(len(pts_match), 400)
+            if state["recover_left"] > 0:
+                prior_weight = 0.0
             score = score0 = 0.0
             try:
                 # yaw 搜索只在首帧/重定位时做（初值可能差），跟踪阶段关掉避免抖动
@@ -1202,8 +1445,18 @@ def main():
                 if matcher == "correlative":
                     # 首帧/重定位用大窗口全局搜（能纠正手动改的几米误差），跟踪用小窗口
                     if state["first"]:
-                        cr, cs = corr_reloc_range, corr_reloc_step
-                        cyr, cys = corr_reloc_yaw_range, corr_reloc_yaw_step
+                        if state["recover_left"] > 0:
+                            # 找回阶段：窗口比常规重定位更大，覆盖 LIO 世界系跳变
+                            cr = recover_range_m
+                            cs = max(corr_reloc_step, 1.5)
+                            # 找回阶段的 yaw 窗口要收窄：T_map_camera_init 近似常量，
+                            # LIO 世界系跳变（本仓库设计的典型场景）是纯刚性平移，
+                            # 真正该改的只有 T 的平移，yaw 只该有配准残差。
+                            # 这里放宽到 ±15° 会让搜索先跳到"朝向错开"的伪极小上。
+                            cyr, cys = recover_yaw_range, corr_reloc_yaw_step
+                        else:
+                            cr, cs = corr_reloc_range, corr_reloc_step
+                            cyr, cys = corr_reloc_yaw_range, corr_reloc_yaw_step
                     else:
                         cr, cs = corr_range, corr_step
                         cyr, cys = corr_yaw_range, corr_yaw_step
@@ -1212,8 +1465,13 @@ def main():
                         corr=(cr, cs), corr_yaw=(cyr, cys),
                         fine=(fine_dist, 30), constrain_3dof=constrain_3dof,
                         prior_weight=prior_weight,
-                        prefer_init=state["first"],
-                        init_margin=reloc_init_margin)
+                        # 找回阶段要允许"搜索解优于旧初值"直接胜出，关掉"偏好初值"
+                        prefer_init=(state["first"] and state["recover_left"] <= 0),
+                        init_margin=reloc_init_margin,
+                        # 找回阶段精配只解平移：yaw 交给上面的相关搜索（小窗）决定。
+                        # 点对面精配里 yaw 自由，长直走廊上能滑走几十度而不掉 inlier。
+                        fine_dof=((3, 4) if (state["recover_left"] > 0 and constrain_3dof)
+                                  else None))
                     state["score"], state["score0"] = score, score0
                 elif matcher == "open3d":
                     T_new, inlier, rms = open3d_multiscale_align(
@@ -1237,7 +1495,24 @@ def main():
                 if state["first"]:
                     # 重定位阶段没配好：继续等，不要盲信一个坏结果
                     state["reloc_tries"] += 1
-                    if state["reloc_tries"] >= max(1, reloc_max_tries):
+                    if state["recover_left"] > 0:
+                        state["recover_left"] -= 1
+                        if state["recover_left"] <= 0:
+                            # 找回额度用完 → 回到"冻结等人工/GPS"，不再空耗 CPU
+                            state["first"] = False
+                            state["first_source"] = None
+                            state["reloc_cand"] = []
+                            state["reloc_tries"] = 0
+                            state["frozen_since"] = now
+                            state["lost_count"] = max(1, lost_freeze_after)
+                            rospy.logwarn("[map_localizer] 找回 %d 个周期仍未命中"
+                                          "（inlier %.2f）→ 回到冻结，等 2D Pose/GPS",
+                                          max(1, recover_max_step), inlier)
+                        else:
+                            rospy.loginfo_throttle(2.0,
+                                "[map_localizer] 找回中（剩 %d 次额度，inlier %.2f）",
+                                state["recover_left"], inlier)
+                    elif state["reloc_tries"] >= max(1, reloc_max_tries):
                         state["reloc_tries"] = 0
                         state["reloc_cand"] = []
                         rospy.logwarn_throttle(3.0,
@@ -1256,21 +1531,27 @@ def main():
                     T_commit, state["z_frozen"] = _apply_z(
                         T_commit, T_cb, state["z_frozen"],
                         ground_grid, sensor_height, z_mode, map_sensor_z, plane_z)
-                    jump = float(np.linalg.norm(T_commit[:3, 3] - state["T"][:3, 3]))
-                    if (state.get("first_source") == "auto" and state.get("T_valid")
-                            and jump > max_reloc_jump):
+                    # 3-DOF 约束下 z 不是配准自由度；plane 模式里 T_z 只是 -T_cb.z 的镜像，
+                    # 用 3D 距离会把 LIO 的 z 抖动误判成"重定位跳太远"→ 改用 xy + yaw。
+                    dxy, dyaw = _jump_of(state["T"], T_commit)
+                    if (state.get("first_source") in ("auto", "recover")
+                            and state.get("T_valid")
+                            and (dxy > max_reloc_jump or dyaw > max_reloc_jump_yaw)):
                         # 自动重定位想把 T 拉走太远：拒绝并冻结 T，保持 LOST。
                         # 手动 2D Pose（first_source=init）不受这个限制。
                         state["first"] = False
                         state["first_source"] = None
                         state["reloc_cand"] = []
                         state["reloc_tries"] = 0
+                        state["recover_left"] = 0     # 找回也算用掉额度，回到冻结
+                        state["frozen_since"] = now
                         state["label"] = "LOST"
-                        state["lost_count"] += 1
+                        state["lost_count"] = max(state["lost_count"] + 1,
+                                                  lost_freeze_after)
                         state["health"] = False
                         rospy.logwarn_throttle(2.0,
-                            "[map_localizer] 自动重定位 T 跳变 %.1fm > %.1fm，拒绝并冻结 T",
-                            jump, max_reloc_jump)
+                            "[map_localizer] 自动重定位 T 跳变 %.1fm/%.1f° > %.1fm/%.1f°，"
+                            "拒绝并冻结 T", dxy, dyaw, max_reloc_jump, max_reloc_jump_yaw)
                     else:
                         state["T"] = T_commit
                         state["T_valid"] = True
@@ -1282,6 +1563,11 @@ def main():
                         state["lost_count"] = 0
                         state["reloc_tries"] = 0
                         state["reloc_cand"] = []
+                        state["frozen_since"] = None
+                        if state["recover_left"] > 0:
+                            rospy.loginfo("[map_localizer] 找回成功（剩余 %d 次额度清零）",
+                                          state["recover_left"])
+                        state["recover_left"] = 0
                         state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
                             else "DEGRADED"
                         rospy.loginfo("[map_localizer] 重定位确认 %d/%d -> %s（inlier %.2f, rms %.3f）",
@@ -1293,23 +1579,50 @@ def main():
                         "[map_localizer] 重定位确认中 %d/%d（候选 T=(%.1f,%.1f)）",
                         len(cand), need, T_new[0, 3], T_new[1, 3])
                     if state["reloc_tries"] >= max(1, reloc_max_tries) and cand:
-                        # 兜底：一直不一致时，用最近一次候选，避免永远卡在 RELOC
+                        # 兜底：一直不一致时用最近一次候选，避免永远卡在 RELOC。
+                        # 但"候选彼此不一致"本身说明搜索在自相似区域反复摆动，
+                        # 这时无条件采纳等于随机猜（实测把 T 从 y=0.2 拖到 2.6）。
+                        # 所以兜底也必须过同样的门槛：观测达标 + 跳变在 max_reloc_jump 内。
                         T_commit = cand[-1]
                         T_commit, state["z_frozen"] = _apply_z(
                             T_commit, T_cb, state["z_frozen"],
                             ground_grid, sensor_height, z_mode, map_sensor_z, plane_z)
-                        state["T"] = T_commit
-                        if use_filter:
-                            state["kf"] = PoseFilter3DOF(
-                                [T_commit[0, 3], T_commit[1, 3], math.degrees(yaw_of(T_commit))])
-                        state["first"] = False
-                        state["lost_count"] = 0
-                        state["reloc_tries"] = 0
-                        state["reloc_cand"] = []
-                        state["label"] = "DEGRADED"
-                        rospy.logwarn_throttle(2.0,
-                            "[map_localizer] 重定位候选始终不一致（%d 次），采用最近一次，标记 DEGRADED",
-                            max(1, reloc_max_tries))
+                        dxy, dyaw = _jump_of(state["T"], T_commit)
+                        jump_bad = (state.get("T_valid")
+                                    and (dxy > max_reloc_jump or dyaw > max_reloc_jump_yaw))
+                        if jump_bad or inlier < lost_inlier or rms > max_rms:
+                            # 兜底也不可信：放弃这次重定位，原地保持，等下一轮或人工 2D Pose。
+                            # 注意不要累加 lost_count：重定位失败不是因为"看丢了"，
+                            # 累加会凑够 lost_freeze_after 触发冻结，把可恢复的情形冻死。
+                            state["first"] = False
+                            state["first_source"] = None
+                            state["reloc_cand"] = []
+                            state["reloc_tries"] = 0
+                            state["label"] = "DEGRADED"
+                            state["reject_streak"] = 0
+                            rospy.logwarn_throttle(2.0,
+                                "[map_localizer] 重定位候选始终不一致（%d 次）且兜底不可信"
+                                "（跳变 %.1fm/%.1f°，inlier %.2f，rms %.3f）→ 放弃，保持原地",
+                                max(1, reloc_max_tries), dxy, dyaw, inlier, rms)
+                        else:
+                            state["T"] = T_commit
+                            state["T_valid"] = True
+                            if use_filter:
+                                state["kf"] = PoseFilter3DOF(
+                                    [T_commit[0, 3], T_commit[1, 3],
+                                     math.degrees(yaw_of(T_commit))])
+                            state["first"] = False
+                            state["first_source"] = None
+                            state["lost_count"] = 0
+                            state["reject_streak"] = 0
+                            state["reloc_tries"] = 0
+                            state["reloc_cand"] = []
+                            state["frozen_since"] = None
+                            state["recover_left"] = 0
+                            state["label"] = "DEGRADED"
+                            rospy.logwarn_throttle(2.0,
+                                "[map_localizer] 重定位候选始终不一致（%d 次），采用最近一次，"
+                                "标记 DEGRADED", max(1, reloc_max_tries))
             elif use_filter:
                 # IMU 运动门控：几乎没动时冻结修正（只信 IMU），车辆静止则位姿静止不动。
                 # 但加时间上限：长时间静止后仍允许纠偏，避免"停着不动 → 永远不修正"。
@@ -1322,12 +1635,21 @@ def main():
                     state["still_since"] = None
                     still_long = False
                 if still and not still_long:
-                    state["lost_count"] = 0
+                    # 注意：这里只在"配准结果本身是好的"时才把 lost_count 清零。
+                    # 旧逻辑无条件清零，导致"停车 + 已丢失"时 LOST 计数每周期被抹掉，
+                    # 恢复逻辑永远触发不了（实测正是这条掩盖了永久 LOST）。
+                    if inlier >= good_inlier and rms < max_rms:
+                        state["lost_count"] = 0
+                        state["frozen_since"] = None
+                        state["recover_left"] = 0
+                    else:
+                        state["lost_count"] += 1
                     state["reject_streak"] = 0
                     state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
-                        else "DEGRADED"
+                        else "LOST"
                     rospy.loginfo_throttle(2.0,
-                        "[map_localizer] IMU 静止（motion %.3f m）→ 冻结修正，位姿不动", state["motion"])
+                        "[map_localizer] IMU 静止（motion %.3f m）→ 冻结修正，位姿不动"
+                        "（inlier %.2f）", state["motion"], inlier)
                 else:
                     if still_long:
                         rospy.loginfo_throttle(2.0,
@@ -1353,36 +1675,27 @@ def main():
                         state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
                             else "DEGRADED"
                     else:
+                        # 门控拒绝 = 配准修正量超过滤波器 3σ。走到这里的前提是
+                        # inlier/rms 已通过 LOST 判据（lost_inlier / max_rms），也就是
+                        # "扫描在当前 T 附近与地图匹配良好"，只是修正量与滤波器预测不符。
+                        # 所以不能累加 lost_count（拒绝≠丢失），也不该切大窗口重定位：
+                        # 实测自相似走廊里 ±corr_reloc_range(5m) 窗口在弱约束方向上
+                        # 完全没有定位能力，会锁到 y 偏 8.7m 的伪极小（inlier 0.53 照样"通过"
+                        # 连续确认），比拒绝前差得多。
+                        # 真正的原因是滤波器滞后于 LIO 漂移（Q 相对 R 太小），
+                        # 正确做法是放大 P 让门限自适应当前的漂移量级（soften），
+                        # 下一帧就能吸收修正、把滞后补回来。
+                        # 真正的 LIO 世界系跳变会让 inlier 掉到 lost_inlier 以下，
+                        # 走的是上面的 LOST→冻结→找回链路，与此无关。
+                        state["kf"].soften()
                         state["reject_streak"] += 1
-                        if state["reject_streak"] >= 3:
-                            # 连续门控拒绝 = 观测和当前 T 差太远（可能是 LIO 世界系跳了、
-                            # 车被搬走、或初值坏了）。不要用 ±1m 跟踪窗口硬采纳；
-                            # 切到重定位窗口（±5m）+ 连续确认，才可能真正纠回来。
-                            if state["lost_count"] >= lost_freeze_after:
-                                # 已经连续 LOST 很久：冻结 T，不再反复自动重定位
-                                state["reject_streak"] = 0
-                                state["label"] = "LOST"
-                                state["lost_count"] += 1
-                                state["health"] = False
-                                rospy.logwarn_throttle(2.0,
-                                    "[map_localizer] 连续 LOST 超 %d 帧 → 冻结 T，"
-                                    "不再自动重定位（等 2D Pose/GPS）", lost_freeze_after)
-                            else:
-                                state["first"] = True
-                                state["first_source"] = "auto"
-                                state["reloc_cand"] = []
-                                state["reloc_tries"] = 0
-                                state["reject_streak"] = 0
-                                state["label"] = "RELOC"
-                                rospy.logwarn_throttle(2.0,
-                                    "[map_localizer] 连续 3 次门控拒绝 → 切重定位窗口（±%.1fm）重试",
-                                    corr_reloc_range)
-                        else:
-                            state["label"] = "LOST"
-                            state["lost_count"] += 1
-                            rospy.loginfo_throttle(2.0,
-                                "[map_localizer] 门控拒绝：ICP 修正马氏距离 %.1f（超阈值 %.0f），保持原地",
-                                state["kf"].mahalanobis, state["kf"].gate)
+                        state["label"] = "DEGRADED"
+                        nu_trans = float(np.linalg.norm(T_new[:2, 3] - state["T"][:2, 3]))
+                        rospy.loginfo_throttle(2.0,
+                            "[map_localizer] 门控拒绝：马氏 %.1f（超阈值 %.0f），修正量 %.2fm "
+                            "→ 放大滤波器不确定度后保持原地（累计 %d，inlier %.2f，rms %.3f）",
+                            state["kf"].mahalanobis, state["kf"].gate, nu_trans,
+                            state["reject_streak"], inlier, rms)
             else:
                 # 旧版兜底：拒跳变 + 指数平滑（use_filter=false 时）
                 dT = t_inverse(state["T"]) @ T_new
@@ -1466,7 +1779,8 @@ def main():
             Header(stamp=stamp, frame_id=map_frame), aligned.astype(np.float32)))
         rospy.loginfo_throttle(3.0, "[map_localizer] 发布扫描 %d 点 @ map(%.1f,%.1f)",
                                len(aligned), T[0, 3], T[1, 3])
-        health = bool(state["label"] == "TRACKING" and state["lost_count"] == 0)
+        health = bool(state["label"] == "TRACKING" and state["lost_count"] == 0
+                      and not state["odom_bad"])
         state["health"] = health
         pub_health.publish(Bool(data=health))
         pub_status.publish(String(json.dumps(
@@ -1475,6 +1789,9 @@ def main():
              "inlier": round(state["inlier"], 3), "rms": round(state["rms"], 3),
              "motion": round(state["motion"], 2), "lost": state["lost_count"],
              "z": round(T_body[2, 3], 2),
+             "odom_bad": bool(state["odom_bad"]),
+             "odom_bad_reason": state["odom_bad_reason"],
+             "recover_left": int(state["recover_left"]),
              "score": round(state["score"], 1), "score0": round(state["score0"], 1)})))
         T_pos = compose(state["T"], T_cb_use) if T_cb_use is not None else state["T"]
         rospy.loginfo_throttle(1.0, "[map_localizer] %s (inlier %.2f, rms %.3f m) @ map(%.1f,%.1f, z=%.2f)",
@@ -1489,9 +1806,12 @@ def main():
     state["ready"] = True
     pub_ready.publish(Bool(data=True))
     rospy.loginfo("[map_localizer] 就绪：scan=%s odom=%s map=%s voxel=%.2f alpha=%.2f "
-                  "lost_reloc=%s global_reloc=%s reloc_confirm=%d",
+                  "lost_reloc=%s global_reloc=%s reloc_confirm=%d "
+                  "recover=%.0fs/±%.0fm/≤%d次 odom_sanity=%s(±%.0fm, %.0f°)",
                   scan_topic, odom_topic, map_frame, voxel, alpha,
-                  lost_reloc_enable, global_reloc_enable, max(1, reloc_confirm))
+                  lost_reloc_enable, global_reloc_enable, max(1, reloc_confirm),
+                  recover_after_s, recover_range_m, max(1, recover_max_step),
+                  odom_sanity_enable, odom_sanity_abs_z, odom_sanity_rp_deg)
     rospy.spin()
 
 

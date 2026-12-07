@@ -18,6 +18,8 @@
   <arg name="drift_seed" default="0" doc="randomwalk 随机种子"/>
   <arg name="out_csv" default="/tmp/sim_replay_ate.csv" doc="逐帧误差 CSV 输出路径"/>
   <arg name="wait_ready" default="1" doc="1=等 /localization/ready 后再开始"/>
+  <arg name="z_mode" default="" doc="覆盖 z_mode（auto|ground|plane|anchor）；空=用 yaml 配置（默认 auto）"/>
+  <arg name="plane_z" default="" doc="覆盖 plane_z（仅 z_mode=plane 有效）；空=用 yaml 配置"/>
   <arg name="rviz" default="true"/>
 
   <!-- 真实回放：真实关键帧 + 真实轨迹（可选渲染扫描） -->
@@ -37,6 +39,9 @@
   <node pkg="lidar_localization" type="map_localizer.py" name="map_localizer" output="screen">
     <rosparam command="load" file="$(find lidar_localization)/config/map_localizer.yaml"/>
     <param name="prior_map" value="$(arg prior_map)"/>
+    <!-- 参数覆盖：只用于对比实验（plane 平地假设 vs ground 地面网格跟随），留空则用 yaml -->
+    <param if="$(eval arg('z_mode') != '')" name="z_mode" value="$(arg z_mode)"/>
+    <param if="$(eval arg('plane_z') != '')" name="plane_z" value="$(arg plane_z)"/>
   </node>
 
   <group if="$(arg rviz)">

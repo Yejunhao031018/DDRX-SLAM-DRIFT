@@ -23,12 +23,30 @@ global_reloc_enable: true # 首帧无初值时的全局重定位总开关（fals
 sc_min_dist: 0.45        # Scan Context 命中阈值（越小越严；0.5 在自相似场景不可靠）
 match_hz: 2.0           # 地图配准频率（Hz）：LIO 10Hz 连续输出，配准做纠偏（1Hz 太慢，2Hz 更跟手）
 constrain_3dof: true    # 地面约束：冻结 roll/pitch，只优化 x/y/yaw
-z_mode: plane         # z 策略：anchor=首次定住 T_z；plane=平地机体系 z 恒为 plane_z；
-                        #          ground=锁"地面网格+雷达对地高度"
-plane_z: 0.0           # plane 用：平地机体系 z（地图起点 0；v4 后半段约 5.4，按实地设）
+z_mode: auto          # z 策略：auto=启动时按实测地面网格质量自动选 ground/plane（推荐）；
+                        #          ground=锁"地面网格+雷达对地高度"（跟随地形起伏，要求先验地图 z 自洽）；
+                        #          plane=平地机体系 z 恒为 plane_z；anchor=首次定住 T_z
+                        # 选型依据：启动日志会打印"地面网格：高低位差 X m"。
+                        #   位差几十米（如 loc_robust_1123_222906，地面从 -5 漂到 -300）= 图 z 已发散，
+                        #   只能用 plane（auto/ground 会自动退回 plane 并报错）。
+                        #   位差个位数（如 map_1119_yjh_v4 ≈4.5~12.4，路线真起伏）= 用 ground 才能跟上地形。
+                        # **实测为什么不能默认 plane**（本轮关键结论）：3-DOF 配准只解 xy/yaw，但打分是
+                        #   3D 最近邻距离，plane 在地形起伏图上累积的 z 误差会直接污染 xy/yaw 配准。
+                        #   v4 地图 300 帧实测（smooth 3m/5° 漂移）：
+                        #     plane  : 位置均值 1.29m、后 20 帧 5.48m、航向 0.70°、inlier 掉到 0.58
+                        #     ground : 位置均值 0.34m、后 20 帧 0.62m、航向 0.17°、inlier 0.97
+                        #   即 z 错 2m 时配准给出的 yaw 就偏 +1.0°、inlier 0.98→0.21；
+                        #   z 错 3.4m 时 yaw 偏 -1.08°、xy 偏 1.81m。所以 z 必须优先修对。
+plane_z: 0.0           # plane 用：平地机体系 z（地图起点 0；半平地按实地设）
+                        # 注意：plane 只适合真正平坦的场地；本人实测 v4 地图地面从 0 爬到 ~4.5m，
+                        # 用 plane 会导致 z 误差随航程线性累积（实测均值 0.37m→4.6m）
 map_sensor_z: 0.0       # anchor 用：地图起点传感器 z（v4 约 0.0）
-sensor_height: 0.0      # ground 用：雷达对地高度(m)；0=自动用地面网格低分位
+sensor_height: 0.0      # ground 用：雷达对地高度(m)；0=自动用地面网格低分位（v4 实测自动推 1.54m）
 ground_grid_res: 1.0    # ground 用：地面高度网格分辨率(m)
+ground_spread_max: 30.0 # ground 防呆：地面网格高低位差超过此值(m) → 判定先验地图 z 已漂，
+                        #            自动退回 plane 并报错（v4 正常图 12.4m）
+sensor_height_max: 5.0  # ground 防呆：派生雷达对地高度超过此值(m) → 同上退回 plane
+                        #            （实测漂图地面低分位 -246m → 高度 220m）
 project_output_3dof: true # /localization/pose 和 marker 输出水平位姿（roll/pitch=0）；
                           # TF/扫描仍保留雷达安装倾角，扫描对齐不受影响
 filter_ground: true   # 地面过滤：删水平面点只留竖直结构（室外路面无特征，开了可能更准）
@@ -60,8 +78,30 @@ reloc_consist_dist: 0.5 # 连续候选一致判据：平移差 < 此值(m)
 reloc_consist_deg: 3.0  # 连续候选一致判据：航向差 < 此值(deg)
 reloc_max_tries: 6      # 连续不一致/未命中的最大尝试次数，超过则采用最近候选（DEGRADED）
 reloc_init_margin: 0.15 # 搜索分数必须比 T0 自身高此比例，才允许改动手动/全局初值
-max_reloc_jump: 30.0    # 自动重定位 T 跳变上限(m)：超过就拒绝并冻结 T；手动 2D Pose 不受限
-lost_freeze_after: 5   # 连续 LOST 超过多少帧后冻结 T、不再反复自动重定位（等 2D Pose/GPS）
+max_reloc_jump: 30.0    # 自动重定位 T 跳变上限(m，xy)：超过就拒绝并冻结 T；手动 2D Pose 不受限
+max_reloc_jump_yaw: 60.0 # 自动重定位 yaw 跳变上限(deg)：同上
+lost_freeze_after: 5   # 连续 LOST 超过多少帧后冻结 T（冻结期完全跳过配准，避免被坏观测拖走）
+
+# ---- LOST 恢复（本仓库新增）----
+# 旧行为：lost_count 超过 lost_freeze_after 就永久冻结、只在 2D Pose/GPS 介入时恢复。
+# LIO 一旦跳变 8m（超出 corr_reloc_range=5），就会变成"永久 LOST"。
+# 实测（sim_replay 注入 8m LIO 世界系跳变）：改前"跳变后 140 帧未收敛，误差涨到 22m"；
+# 改后"冻结 8.2s → 自动 ±12m 找回 → 15.1s 收敛到 <0.5m"。
+recover_after_s: 8.0   # 冻结多少秒后自动尝试找回（0=关闭，退回旧行为）
+recover_range_m: 12.0  # 找回用相关匹配平移半径(m)：要覆盖常见 LIO 世界系跳变
+recover_yaw_range: 5.0 # 找回用相关匹配航向半径(deg)：故意远小于 corr_reloc_yaw_range(15)
+                       # 依据：本架构 T_map_camera_init 近似常量，LIO 世界系跳变是纯刚性平移，
+                       # 找回该改的是 T 的平移、yaw 只该有配准残差。放宽 yaw 会锁到
+                       # "结构相同朝向错开"的伪极小（实测长直走廊偏 40°、inlier 仍 0.78）
+recover_max_step: 20   # 一次找回最多重试多少个配准周期（2Hz 下约 10s）；用完回到冻结
+
+# ---- LIO 里程合理性检查（本仓库新增）----
+# LIO 长期无绝对参考会发散（实测 z 到 -298m / -667884m，roll/pitch 到 20°/29°）。
+# 越界后配准注定失败，继续尝试只会空耗 CPU，并把"LIO 坏了"误判成"定位层坏了"。
+# 越界时状态置 LIO_BAD、health=false，位姿仍按 T×T_cb 输出但明确不可信。
+odom_sanity_enable: true   # 总开关
+odom_sanity_abs_z: 60.0    # |z| 超过此值判 LIO 坏（路线有坡度，不能卡太紧）
+odom_sanity_rp_deg: 35.0   # |roll| 或 |pitch| 超过此值判 LIO 坏（车顶雷达正常起停到 15~17°）
 
 # ---- 运动门控 ----
 motion_gate_max_still: 10.0 # 静止冻结修正的最长时间(s)：超过后仍允许纠偏，避免停车永久不修正

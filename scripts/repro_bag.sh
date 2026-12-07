@@ -58,10 +58,10 @@ rosbag filter "$BAG" "$OUT/inputs.bag" \
   "topic == '/cloud_registered' or topic == '/aft_mapped_to_init'" \
   > "$OUT/filter.log" 2>&1
 
-echo "== 起定位层（plane_z=0, project=on, global_reloc=off）"
+echo "== 起定位层（z_mode=${Z_MODE:-auto}, project=on, global_reloc=off）"
 rosrun lidar_localization map_localizer.py \
   _prior_map:="$WS/$MAP_DIR/all_downsampled_points.pcd" \
-  _z_mode:=plane _plane_z:=0.0 _project_output_3dof:=true \
+  _z_mode:="${Z_MODE:-auto}" _plane_z:=0.0 _project_output_3dof:=true \
   _global_reloc_enable:=false \
   > "$OUT/loc.log" 2>&1 &
 LOC_PID=$!
