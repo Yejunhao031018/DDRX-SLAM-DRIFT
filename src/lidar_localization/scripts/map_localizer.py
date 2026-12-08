@@ -540,6 +540,26 @@ def _sym_axis(half_range, step):
     return np.arange(-n, n + 1) * float(step)
 
 
+def _sigma_eff(sigma, step_m):
+    """打分核宽度与实际网格步长匹配。
+
+    格子间距 h 时任意真值到最近格点的最坏距离是 h/√2（对角）。若 h >> sigma，
+    真解所在格点的 exp(-d²/σ²) 接近 0（h=1.5/σ=0.5 时 ≈1e-4），搜索会跳到远处
+    "碰巧压在格点上"的伪结构。
+
+    实测（experiments/a5/a5_h_sigma_2d.py，recover 窗口 ±12 m、偏移 1 m、16 帧）：
+
+        h=0.5 : σ=0.5 -> 12%，σ=0.75/1.0 -> 6%
+        h=1.0 : σ=0.5/0.75/1.0 -> 全部 6%
+        h=1.5 : σ=0.5 -> 44%，σ=0.75 -> 38%，σ=1.0 -> 25%
+        h=2.0 : 全都在 44~50%（几何下界，σ 救不回来）
+
+    结论：σ ≈ 1.5h 足够；h ≥ 1.5 m 时瓶颈变成格点分辨率本身，不是 σ。
+    所以这里取 1.5*h，并把"步长别超过 ~1 m"写进调用方的默认参数。
+    """
+    return max(float(sigma), 1.5 * abs(float(step_m)))
+
+
 def _score_at(src, tree, T, sigma):
     """在给定变换下算距离场似然分（与 _corr_search 同一打分口径）。"""
     p = transform_pts(T, src)
@@ -549,21 +569,43 @@ def _score_at(src, tree, T, sigma):
 
 def _corr_search(src, tree, T0, range_m, step_m, yaw_range_deg, yaw_step_deg, sigma,
                  prior_weight=0.0):
+    """在 T0 附近的 (x, y, yaw) 窗口里用距离场似然打分取全局最优。
+
+    候选变换绕【T0 当前位姿自身】旋转，平移是世界系下的直接偏移：
+
+        p' = Rz(dyaw) · R0 · s + t0 + (dx, dy, 0)
+
+    而不是绕世界原点旋转：
+
+        p' = Rz(dyaw) · (R0 · s + t0) + (dx, dy, 0)      # 旧写法，有 bug
+
+    旧写法的杠杆位移是 2·|t0|·sin(dyaw/2)：大场地（|t0| 数十米）里 yaw 偏几度
+    就会把整个点云撬动数米，把 ±range_m 的搜索网格整个吃掉，优化器只能选
+    "少转一点 + 横向平一段"的折中伪解。实测（experiments/a5）在 |t0| 中位
+    24.5 m 的场上，8° 对应 3.4 m 杠杆，失败率 20.1% → 修正后 9.7%。
+    详见 docs/研究笔记_时延盆地.md §15.4。
+    """
+    sigma_eff = _sigma_eff(sigma, step_m)
     best_score = -1e18
     best_T = T0
     best_off = (0.0, 0.0, 0.0)
+    R0 = T0[:3, :3]
+    t0 = T0[:3, 3]
     xs = _sym_axis(range_m, step_m)
     yaws = _sym_axis(yaw_range_deg, yaw_step_deg)
     for dx in xs:
         for dy in xs:
             for dyaw in yaws:
-                T_cand = compose(T_from_rt(rot_z(dyaw), [dx, dy, 0.0]), T0)
+                R_cand = rot_z(dyaw) @ R0
+                t_cand = t0 + np.array([dx, dy, 0.0])
+                T_cand = T_from_rt(R_cand, t_cand)
                 p = transform_pts(T_cand, src)
                 d, _ = tree.query(p, k=1)
-                score = float(np.exp(-(d * d) / (sigma * sigma)).sum())
+                score = float(np.exp(-(d * d) / (sigma_eff * sigma_eff)).sum())
                 if prior_weight > 0.0:
                     # 先验惩罚：自相似场景里，离 T0 越远越该有代价，
                     # 避免"结构一样、位置错开"的伪极小以微弱分数胜出。
+                    # 修正后 (dx,dy) 是纯世界平移，与 range_m 同量纲，惩罚合理。
                     score -= prior_weight * (
                         (dx / max(range_m, 1e-9)) ** 2 +
                         (dy / max(range_m, 1e-9)) ** 2 +
@@ -588,19 +630,26 @@ def correlative_align(src, map_pts, tree, T0, range_m=1.0, step_m=0.5,
     # 子采样到 ~400 点，控制搜索成本
     if len(src) > 400:
         src = src[::max(1, len(src) // 400)][:400]
-    score0 = _score_at(src, tree, T0, sigma)
+    # score0 必须用和 _corr_search 完全相同的打分口径（含 sigma 步长耦合），
+    # 否则 prefer_init 的"搜索分数是否高出 margin"会比较两个不可比的数。
     if range_m > 8.0:
-        # 粗到细：先大范围粗搜，再局部细搜（处理大误差，同时保持速度）
-        Tcoarse, _, _ = _corr_search(src, tree, T0, range_m, max(step_m, 4.0),
+        # 粗到细：先大范围粗搜，再局部细搜（处理大误差，同时保持速度）。
+        # 级 1 步长不低于 4.0 m 是为了控制候选数（±12m 上若用 1.0 m 就是
+        # 24²×yaw 个候选），但它只是"找大致哪个峰"，真解精度由级 2 决定，
+        # 所以级 2 的步长必须够细（实测 h2=1.5 -> 25% 失败，h2=1.0 -> 6%）。
+        h1 = max(step_m, 4.0)
+        Tcoarse, _, _ = _corr_search(src, tree, T0, range_m, h1,
                                      yaw_range_deg, max(yaw_step_deg, 10.0), sigma,
                                      prior_weight=prior_weight)
         Tbest, score, off = _corr_search(src, tree, Tcoarse, min(6.0, range_m), step_m,
                                          min(yaw_range_deg, 10.0), yaw_step_deg, sigma,
                                          prior_weight=prior_weight)
+        score0 = _score_at(src, tree, T0, _sigma_eff(sigma, step_m))
     else:
         Tbest, score, off = _corr_search(src, tree, T0, range_m, step_m,
                                          yaw_range_deg, yaw_step_deg, sigma,
                                          prior_weight=prior_weight)
+        score0 = _score_at(src, tree, T0, _sigma_eff(sigma, step_m))
     return Tbest, score, score0, off
 
 
@@ -947,7 +996,11 @@ def main():
     corr_yaw_range = rospy.get_param("~corr_yaw_range", 5.0)
     corr_yaw_step = rospy.get_param("~corr_yaw_step", 2.5)
     corr_reloc_range = rospy.get_param("~corr_reloc_range", 5.0)
-    corr_reloc_step = rospy.get_param("~corr_reloc_step", 1.0)
+    # 重定位窗口的步长必须是 ~0.5 m 级：搜索只负责把种子送进点对面精配的
+    # 收敛盆地（实测 ~1 m）。步长 1.0 m 时种子偏差中位 0.15 m（尚可），
+    # 但 h≥1.5 m 时偏差 0.5~1.0 m 就吃掉整个盆地，1 m 偏移失败率 25~44%
+    # （experiments/a5/a5_h_sigma_2d.py）。候选数 5.0m/0.5=21²=441 个，~30 ms。
+    corr_reloc_step = rospy.get_param("~corr_reloc_step", 0.5)
     corr_reloc_yaw_range = rospy.get_param("~corr_reloc_yaw_range", 15.0)
     corr_reloc_yaw_step = rospy.get_param("~corr_reloc_yaw_step", 5.0)
     use_filter = rospy.get_param("~use_filter", True)
@@ -974,6 +1027,10 @@ def main():
     #   odom_sanity_*   : LIO 自身合理性检查（z / roll-pitch 越界判为 LIO 坏了）
     recover_after_s = float(rospy.get_param("~recover_after_s", 8.0))
     recover_range_m = float(rospy.get_param("~recover_range_m", 12.0))
+    # 找回阶段的搜索步长。必须显著小于点对面精配的收敛盆地（实测 ~1 m）：
+    # 搜索只负责把种子送进盆地，步长 1.5 m 时种子偏差中位 0.53 m，1 m 偏移
+    # 失败率 25%；步长 1.0 m 降至 6%（experiments/a5/a5_step_sweep.py）。
+    recover_step = float(rospy.get_param("~recover_step", 1.0))
     recover_max_step = int(rospy.get_param("~recover_max_step", 20))
     # 找回阶段的 yaw 搜索半径(deg)。为什么明显小于 corr_reloc_yaw_range(15)：
     # T_map_camera_init 在本架构里近似常量，LIO 世界系跳变是纯刚性平移，
@@ -1446,9 +1503,14 @@ def main():
                     # 首帧/重定位用大窗口全局搜（能纠正手动改的几米误差），跟踪用小窗口
                     if state["first"]:
                         if state["recover_left"] > 0:
-                            # 找回阶段：窗口比常规重定位更大，覆盖 LIO 世界系跳变
+                            # 找回阶段：窗口比常规重定位更大，覆盖 LIO 世界系跳变。
+                            # 步长用 recover_step（默认 1.0）而不是 1.5：实测
+                            # h=1.5 时种子偏差中位 0.53 m，已逼近点对面精配盆地
+                            # (~1 m)，1 m 偏移就有 25% 失败；降到 1.0 后是 6%，
+                            # 候选数 552->992、耗时 27->41 ms。找回是低频事件
+                            # （冻结 8 s 才触发一次），这点成本可以接受。
                             cr = recover_range_m
-                            cs = max(corr_reloc_step, 1.5)
+                            cs = min(recover_step, recover_range_m / 4.0)
                             # 找回阶段的 yaw 窗口要收窄：T_map_camera_init 近似常量，
                             # LIO 世界系跳变（本仓库设计的典型场景）是纯刚性平移，
                             # 真正该改的只有 T 的平移，yaw 只该有配准残差。

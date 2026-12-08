@@ -29,6 +29,17 @@ from scipy.interpolate import CubicSpline
 from sklearn.metrics import roc_auc_score, roc_curve
 import map_localizer as ML
 
+sys.path.insert(0, "experiments/report")
+try:
+    from progress import Reporter
+except Exception:                                    # 进度上报是可选装饰
+    class Reporter:
+        def __init__(self, *a, **k): pass
+        def update(self, *a, **k): pass
+        def log(self, *a, **k): pass
+        def done(self, *a, **k): pass
+        def fail(self, *a, **k): pass
+
 rng = np.random.default_rng(20261208)
 
 MAP_DIR="map/loc_robust_1123_222906"; BAG="loc_robust.bag"
@@ -48,9 +59,15 @@ def vel_at(tk,e=0.01):
 
 NSCORE=200
 def search_detail(tree, src, T0, rngm, step, yaw_rng, yaw_step, sigma=0.5):
-    """返回 (best_T, best_score, second_mode_score, score_at_T0, M)"""
+    """返回 (best_off, best_score, second_mode_score, score_at_T0, M)
+
+    绕【位姿自身】旋转（见 map_localizer._corr_search）；sigma 与步长耦合
+    sigma_eff=max(sigma, 1.5*step)，否则真解落在格点间会被判零分。
+    """
     s=src[::max(1,len(src)//NSCORE)][:NSCORE]; M=len(s)
-    p0=(T0[:3,:3]@s.T).T+T0[:3,3]
+    sigma=max(sigma, 1.5*step)
+    p0=(T0[:3,:3]@s.T).T                      # 只旋转到世界方向，不平移
+    t0=T0[:3,3]
     xs=np.arange(-rngm,rngm+1e-9,step); yaws=np.arange(-yaw_rng,yaw_rng+1e-9,yaw_step)
     cands=[(dx,dy,dyaw) for dx in xs for dy in xs for dyaw in yaws]; C=len(cands)
     cs=np.cos(np.radians([c[2] for c in cands])); sn=np.sin(np.radians([c[2] for c in cands]))
@@ -58,7 +75,7 @@ def search_detail(tree, src, T0, rngm, step, yaw_rng, yaw_step, sigma=0.5):
     x0=np.tile(p0[:,0],C); y0=np.tile(p0[:,1],C); z0=np.tile(p0[:,2],C)
     cx=np.repeat(cs,M); sx=np.repeat(sn,M); ddx=np.repeat(dxs,M); ddy=np.repeat(dys,M)
     P=np.empty((C*M,3))
-    P[:,0]=x0*cx-y0*sx+ddx; P[:,1]=x0*sx+y0*cx+ddy; P[:,2]=z0
+    P[:,0]=x0*cx-y0*sx+t0[0]+ddx; P[:,1]=x0*sx+y0*cx+t0[1]+ddy; P[:,2]=z0+t0[2]
     d,_=tree.query(P,workers=-1)
     sc=np.exp(-(d*d)/(sigma*sigma)).reshape(C,M).sum(1)
     b=int(np.argmax(sc))
@@ -71,13 +88,18 @@ def search_detail(tree, src, T0, rngm, step, yaw_rng, yaw_step, sigma=0.5):
     s0=float(sc[m0][0]) if m0.any() else float("nan")
     return best, float(sc[b]), s2, s0, M
 
+def apply_cand(T0, dx, dy, dyaw):
+    """绕位姿自身旋转 + 世界系平移。"""
+    T=T0.copy(); T[:3,:3]=ML.rot_z(dyaw)@T0[:3,:3]
+    T[:3,3]=T0[:3,3]+np.array([dx,dy,0.0]); return T
+
 def pipeline_full(src, T0, tree_s, mp_f, mn_f, tree_f):
     """完整方法，返回位姿 + 全部在线信号"""
     t0=time.perf_counter()
     (dx,dy,dyaw),sb,s2,s0,M = search_detail(tree_s,src,T0,3.0,1.0,6.0,3.0)
-    Tb=ML.compose(ML.T_from_rt(ML.rot_z(dyaw),[dx,dy,0.0]),T0)
+    Tb=apply_cand(T0,dx,dy,dyaw)
     (dx2,dy2,dyaw2),sb2,s2b2,_,_ = search_detail(tree_s,src,Tb,1.0,0.25,3.0,1.5)
-    Ts=ML.compose(ML.T_from_rt(ML.rot_z(dyaw2),[dx2,dy2,0.0]),Tb)
+    Ts=apply_cand(Tb,dx2,dy2,dyaw2)
     t_search=(time.perf_counter()-t0)*1000
     t0=time.perf_counter()
     Tf,inl,rms=ML.point_to_plane(src,mp_f,mn_f,tree_f,Ts,max_dist=0.4,iters=30)
@@ -105,14 +127,21 @@ print(f"候选帧={len(frames)}", flush=True)
 
 rows=[]
 print("\n逐帧 x 12 随机偏移 ...", flush=True)
+REP=Reporter("A2 重跑：验收判据 ROC", total=len(frames))
+REP.log(f"候选帧 {len(frames)}，每帧 12 个随机偏移")
 for tki,(tk,xyz) in enumerate(frames):
     Tk=pose_at(tk)
     src=ML.voxel_downsample((Tk[:3,:3].T@(xyz-Tk[:3,3]).T).T,0.10)
     vv=vel_at(tk); sp=np.linalg.norm(vv[:2])
-    if len(src)<150: continue
+    if len(src)<150:
+        REP.update(tki+1, note=f"跳过 tk={tk:.0f}（点数不足）")
+        continue
     Tb0,_,_=ML.point_to_plane(src,mp25,mn25,tree25,Tk.copy(),max_dist=0.4,iters=30)
     base=float(np.linalg.norm((Tb0@np.linalg.inv(Tk))[:3,3]))
-    if base>0.12: continue          # 论文口径：只评估本来就能配上的帧
+    if base>0.12:
+        REP.update(tki+1, note=f"跳过 tk={tk:.0f}（base={base:.2f}）")
+        REP.log(f"跳帧 tk={tk:.0f} base={base:.2f}>0.12")
+        continue        # 论文口径：只评估本来就能配上的帧
     for k in range(12):
         mag=rng.uniform(0.2,3.0); ang=rng.uniform(0,2*np.pi)
         dyaw=rng.uniform(-8,8)
@@ -126,6 +155,10 @@ for tki,(tk,xyz) in enumerate(frames):
                          e=e,ok_rel=bool(e-base<=0.10),ok_abs=bool(e<0.15),
                          **{k2:v for k2,v in o.items() if k2!="T"}))
     print(f"  {tki+1}/{len(frames)} n={len(rows)}", flush=True)
+    okn=sum(1 for r in rows if r["ok_rel"])
+    REP.update(tki+1, note=f"帧 {len(rows)//12} · 样本 {len(rows)} · 成功 {okn}/{len(rows)} ({okn/len(rows)*100:.0f}%)")
+    REP.log(f"tk={tk:.0f} n={len(rows)} 成功率 {okn/len(rows)*100:.0f}%")
+REP.log(f"采集完成：{len(rows)} 个样本，开始算 ROC")
 
 print(f"\n总样本={len(rows)}  相对判据成功={np.mean([r['ok_rel'] for r in rows])*100:.0f}%  "
       f"绝对判据成功={np.mean([r['ok_abs'] for r in rows])*100:.0f}%")
@@ -157,4 +190,5 @@ for label_name, label in [("相对 e-base<=0.10", "ok_rel"), ("绝对 e<0.15", "
     print(f"  -> 最强单信号: {best[0][1]} (AUC={best[0][0]:.3f})")
 
 json.dump(rows, open("experiments/a2/a2_roc.json","w"), indent=1)
+REP.done(f"{len(rows)} 个样本 · 成功率 {np.mean([r['ok_rel'] for r in rows])*100:.0f}%")
 print("\n-> experiments/a2/a2_roc.json")

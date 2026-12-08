@@ -82,18 +82,56 @@ def _subsample(pts, n):
 def grid_search(T0, pts, tree, gate_dist, dz_list, dyaw_list, dxy_list):
     """在 T0 附近做 (dx, dy, dz, dyaw) 网格粗搜，返回 (best_T, best_inlier)。
 
-    对 T0 做**左乘**扰动（世界系），即候选 = ΔT · T0。
+    候选绕【T0 自身平移】旋转，平移是世界系下的直接偏移：
+
+        t_cand = t0 + (dx, dy, dz),  R_cand = Rz(dyaw)·R0
+
+    不是 `compose(ΔT, T0)`（= 绕世界原点旋转）。后者在 |t0| 大时杠杆
+    |(I-Rz)t0| = 2|t0|sin(dyaw/2) 会吃掉整个搜索窗——本仓库 |t0| 中位
+    24.5 m，8° 即 3.4 m。详见 map_localizer._corr_search 与
+    docs/研究笔记_时延盆地.md §15.4。
     """
     best_T, best_inl = T0, _inlier(T0, pts, tree, gate_dist)
+    R0 = T0[:3, :3]
+    t0 = T0[:3, 3]
     for dz in dz_list:
         for dyaw in dyaw_list:
+            R_cand = M.rot_z(dyaw) @ R0
             for dx in dxy_list:
                 for dy in dxy_list:
-                    T = M.compose(M.T_from_rt(M.rot_z(dyaw), [dx, dy, dz]), T0)
+                    T = M.T_from_rt(R_cand, t0 + np.array([dx, dy, dz]))
                     inl = _inlier(T, pts, tree, gate_dist)
                     if inl > best_inl:
                         best_T, best_inl = T, inl
     return best_T, best_inl
+
+
+def _kdtree_query(tree, pts, workers=-1):
+    """cKDTree.query 的跨版本并行封装。
+
+    scipy >= 1.6 用 workers=-1，1.2~1.5 用 n_jobs=-1，更早（车机 0.19.1）只能串行。
+    返回 (distances, indices)。并行在小机上可把大窗粗搜从 ~50s 压到 ~4s，
+    且结果与串行完全一致（仅并行执行，不改距离计算）。
+    """
+    if workers:
+        for kw in ("workers", "n_jobs"):
+            try:
+                return tree.query(pts, k=1, **{kw: workers})
+            except TypeError:
+                continue
+    return tree.query(pts, k=1)
+
+
+def _vec_inlier(P, offs, tree, gate, workers=-1):
+    """向量化：P (N,3) 基准点，offs (K,3) 平移候选，返回 (K,) 各候选的 inlier。
+
+    一次性把 K×N 个点送进 KDTree，比逐候选循环快 1~2 个数量级；再叠加并行查询
+    后大窗粗搜（级 1: 48 yaw × 567 offset × 120 点 ≈ 3.26M 次）从 ~47s 降到 ~3s。
+    """
+    K, N = len(offs), len(P)
+    pts = (P[None, :, :] + offs[:, None, :]).reshape(-1, 3)
+    d, _ = _kdtree_query(tree, pts, workers)
+    return (d < gate).reshape(K, N).mean(1)
 
 
 def hierarchical_search(T0, pts, tree, args, anchor_pos=None, T_cb=None):
@@ -106,8 +144,14 @@ def hierarchical_search(T0, pts, tree, args, anchor_pos=None, T_cb=None):
     都够不着（实测只能到 0.29）。
 
     正确做法：给定 map 系锚点位置 p（SC 给的机体系位置），对每个候选航向 yaw，
-    平移由 t = p − R(yaw)·t_cb 直接解出（保证机体系正好落在 p）。于是搜索维度
-    降到 yaw(24) × z(13) × xy(9) ≈ 2.8k，1 秒内收敛。
+    平移由 t = p − R(yaw)·t_cb 直接解出（保证机体系正好落在 p）。
+
+    **实测教训（2026-12-08）**：SC 的 anchor 会因场景自相似系统性偏移（本图实测
+    偏 7.79 m，且 top-20 候选全部偏 7~11 m）。若 xy 搜索窗只有 ±1 m，粗搜永远
+    够不着真值，精配会落到伪极小——表现为"车在别处启动"（大平移/大旋转）时
+    定位失败。因此级 1 必须在 xy 上开 **±reloc_xy（默认 10 m）** 的大网格，配合
+    **更细的 yaw（7.5°）**，一次就能拿到 inl≈0.99 的粗解；实测 +120m 平移偏移
+    从 32.7 m 误差降到 1.7 m、旋转 160° 从失败到 0.16 m。
     """
     if anchor_pos is None:
         return grid_search(T0, pts, tree, args.gate_dist,
@@ -117,50 +161,66 @@ def hierarchical_search(T0, pts, tree, args, anchor_pos=None, T_cb=None):
 
     p_anchor = np.asarray(anchor_pos, dtype=float)
     t_cb = T_cb[:3, 3] if T_cb is not None else np.zeros(3)
-    p_coarse = _subsample(pts, 200)
+    p_coarse = _subsample(pts, 120)
+    rxy = float(getattr(args, "reloc_xy", 2.0))
+    # 级 1 的 xy 网格要覆盖 SC anchor 的系统性偏移（本图实测 ~8 m），
+    # 但若用户显式给了很小的 reloc_xy（<3m）则尊重之（纯跟踪场景）。
+    rxy1 = max(rxy, 10.0) if rxy >= 3.0 else rxy
+    step1 = 2.5 if rxy1 >= 6.0 else 1.0
 
-    # ---- 级 1：yaw 全 360°/15°，z ±reloc_z/0.5
+    # ---- 级 1：yaw 全 360°/7.5°，xy ±rxy1/step1，z ±reloc_z/1.0
+    xy = np.arange(-rxy1, rxy1 + 1e-9, step1)
+    dzs = np.arange(-args.reloc_z, args.reloc_z + 1e-9, 1.0)
+    offs = np.array([[dx, dy, dz] for dx in xy for dy in xy for dz in dzs])
     best = None
-    for yd in np.arange(0.0, 360.0, 15.0):
+    for yd in np.arange(0.0, 360.0, 7.5):
         R = M.rot_z(yd)
-        t = p_anchor - R @ t_cb
-        for dz in np.arange(-args.reloc_z, args.reloc_z + 1e-9, 0.5):
-            T = M.T_from_rt(R, [t[0], t[1], t[2] + dz])
-            a = _inlier(T, p_coarse, tree, 0.6)
-            if best is None or a > best[0]:
-                best = (a, yd, dz, T)
-    a1, yd1, dz1, _ = best
-    print("      级 1: inl=%.3f  yaw=%.1f° dz=%+.2f" % (a1, yd1, dz1))
+        tb = p_anchor - R @ t_cb
+        P = (R @ p_coarse.T).T + tb
+        inl = _vec_inlier(P, offs, tree, 0.5)
+        k = int(np.argmax(inl))
+        if best is None or inl[k] > best[0]:
+            best = (float(inl[k]), float(yd), offs[k].copy())
+    a1, yd1, o1 = best
+    print("      级 1: inl=%.3f  yaw=%.1f° off=(%+.1f,%+.1f,%+.1f)"
+          % (a1, yd1, o1[0], o1[1], o1[2]))
 
-    # ---- 级 2：yaw ±15°/3°，z ±0.5/0.25，xy ±1/1
+    # ---- 级 2：yaw ±7.5°/1.5°，off ±2.5/0.5
+    xy2 = np.arange(-2.5, 2.5 + 1e-9, 0.5)
+    dz2 = np.arange(-1.0, 1.0 + 1e-9, 0.25)
+    offs2 = np.array([[dx, dy, dz] for dx in xy2 for dy in xy2 for dz in dz2])
     best = None
-    for yd in np.arange(yd1 - 15.0, yd1 + 15.0 + 1e-9, 3.0):
+    for yd in np.arange(yd1 - 7.5, yd1 + 7.5 + 1e-9, 1.5):
         R = M.rot_z(yd)
-        t = p_anchor - R @ t_cb
-        for dz in np.arange(dz1 - 0.5, dz1 + 0.5 + 1e-9, 0.25):
-            for dx in (-1.0, 0.0, 1.0):
-                for dy in (-1.0, 0.0, 1.0):
-                    T = M.T_from_rt(R, [t[0] + dx, t[1] + dy, t[2] + dz])
-                    a = _inlier(T, p_coarse, tree, 0.4)
-                    if best is None or a > best[0]:
-                        best = (a, yd, dz, T)
-    a2, yd2, dz2, T2 = best
-    print("      级 2: inl=%.3f  yaw=%.1f° dz=%+.2f" % (a2, yd2, dz2))
+        tb = p_anchor - R @ t_cb
+        P = (R @ p_coarse.T).T + tb
+        inl = _vec_inlier(P, o1 + offs2, tree, 0.4)
+        k = int(np.argmax(inl))
+        if best is None or inl[k] > best[0]:
+            best = (float(inl[k]), float(yd), o1 + offs2[k])
+    a2, yd2, o2 = best
+    print("      级 2: inl=%.3f  yaw=%.1f° off=(%+.2f,%+.2f,%+.2f)"
+          % (a2, yd2, o2[0], o2[1], o2[2]))
 
-    # ---- 级 3：yaw ±3°/0.75°，z ±0.25/0.1，xy ±0.5/0.25，全扫描
+    # ---- 级 3：yaw ±1.5°/0.3°，off ±0.5/0.1，全扫描
+    xy3 = np.arange(-0.5, 0.5 + 1e-9, 0.1)
+    dz3 = np.arange(-0.25, 0.25 + 1e-9, 0.05)
+    offs3 = np.array([[dx, dy, dz] for dx in xy3 for dy in xy3 for dz in dz3])
     best = None
-    for yd in np.arange(yd2 - 3.0, yd2 + 3.0 + 1e-9, 0.75):
+    for yd in np.arange(yd2 - 1.5, yd2 + 1.5 + 1e-9, 0.3):
         R = M.rot_z(yd)
-        t = p_anchor - R @ t_cb
-        for dz in np.arange(dz2 - 0.25, dz2 + 0.25 + 1e-9, 0.1):
-            for dx in (-0.5, -0.25, 0.0, 0.25, 0.5):
-                for dy in (-0.5, -0.25, 0.0, 0.25, 0.5):
-                    T = M.T_from_rt(R, [t[0] + dx, t[1] + dy, t[2] + dz])
-                    a = _inlier(T, pts, tree, 0.4)
-                    if best is None or a > best[0]:
-                        best = (a, yd, dz, T)
-    a3, yd3, dz3, T3 = best
-    print("      级 3: inl=%.3f  yaw=%.1f° dz=%+.2f" % (a3, yd3, dz3))
+        tb = p_anchor - R @ t_cb
+        P = (R @ pts.T).T + tb
+        inl = _vec_inlier(P, o2 + offs3, tree, 0.4)
+        k = int(np.argmax(inl))
+        if best is None or inl[k] > best[0]:
+            best = (float(inl[k]), float(yd), o2 + offs3[k])
+    a3, yd3, o3 = best
+    R = M.rot_z(yd3)
+    tb = p_anchor - R @ t_cb
+    T3 = M.T_from_rt(R, tb + o3)
+    print("      级 3: inl=%.3f  yaw=%.1f° off=(%+.2f,%+.2f,%+.2f)"
+          % (a3, yd3, o3[0], o3[1], o3[2]))
     return T3, a3
 
 
