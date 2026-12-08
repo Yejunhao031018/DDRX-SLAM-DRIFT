@@ -374,16 +374,36 @@ def _lock_T_z(T, T_cb, ground, sensor_height):
     return T
 
 
-def _apply_z(T, T_cb, z_frozen, ground, sensor_height, z_mode, map_sensor_z, plane_z):
+def _apply_z(T, T_cb, z_frozen, ground, sensor_height, z_mode, map_sensor_z, plane_z,
+             refine_z_max=None):
     """按 z_mode 设置 T_map_camera_init 的 z。
 
     anchor（默认）：只定一次 T_z（首次初始化时 = map_sensor_z - T_cb.z），
         之后跟踪/重定位都保持这个 T_z；2D Pose 的 z 永远不参与。
+    refine：anchor 的升级版 —— T_z 仍以 anchor 偏置为基准，但允许配准算出的 z
+        在 ±refine_z_max 内修正它（相当于"锁偏置 + 小范围自校正"）。
+        实测（a5_z_fix.py，92 帧）把精配放开 z 后 base>0.12 从 21% 降到 7%，
+        因为 T_map_cinit 的真实 z 有 ±0.8 m 抖动，锁死会留下残差。
+        用法：on_scan 里配准前给 state 打上 state["z_refined"]（配准算出的 T_z），
+        本函数只采纳与 anchor 偏置相差 ≤ refine_z_max 的修正。
     plane：平面场景。每帧令 T_z = plane_z - T_cb.z，使机体系 z 恒等于 plane_z，
         完全屏蔽 LIO 的 z 漂移（车在平地上，高度不变）。
+        注意：漂图上 T_cb.z 可漂到 -286 m，会让 T_z=-T_cb.z 被推到几百米外，
+        导致 xy 配准一起崩（§17.8）——漂图请用 anchor/refine，不要用 plane。
     ground：T_z = 局部地面 z + 雷达对地高度 - T_cb.z（随地形起伏）。
     返回 (T, z_frozen)。
     """
+    if z_mode == "refine":
+        if z_frozen is None and T_cb is not None:
+            z_frozen = float(map_sensor_z - T_cb[2, 3])
+        if z_frozen is not None:
+            T = T.copy()
+            zr = T[2, 3]
+            if refine_z_max is not None and abs(zr - z_frozen) <= refine_z_max:
+                T[2, 3] = zr            # 采纳配准的 z 修正（在容差内）
+            else:
+                T[2, 3] = float(z_frozen)   # 超出容差：不信配准，回落到锚定偏置
+        return T, z_frozen
     if z_mode == "ground":
         T2 = _lock_T_z(T, T_cb, ground, sensor_height)
         return T2, float(T2[2, 3])
@@ -1176,6 +1196,7 @@ def main():
     match_hz = rospy.get_param("~match_hz", 1.0)
     constrain_3dof = rospy.get_param("~constrain_3dof", True)
     z_mode = str(rospy.get_param("~z_mode", "auto"))
+    refine_z_max = float(rospy.get_param("~refine_z_max", 1.0))
     map_sensor_z = float(rospy.get_param("~map_sensor_z", 0.0))
     plane_z = float(rospy.get_param("~plane_z", 0.0))
     project_output_3dof = bool(rospy.get_param("~project_output_3dof", True))
@@ -1183,6 +1204,7 @@ def main():
     ground_grid_res = float(rospy.get_param("~ground_grid_res", 1.0))
     ground_spread_max = float(rospy.get_param("~ground_spread_max", 30.0))
     sensor_height_max = float(rospy.get_param("~sensor_height_max", 5.0))
+    auto_fallback_z_mode = str(rospy.get_param("~auto_fallback_z_mode", "anchor"))
     filter_ground = rospy.get_param("~filter_ground", False)
     ground_nz_thresh = rospy.get_param("~ground_nz_thresh", 0.7)
     filter_flat = rospy.get_param("~filter_flat", False)
@@ -1345,21 +1367,31 @@ def main():
         # inlier 恒为 0、整段彻底 LOST（实测 TRACKING 0 帧）。
         # 另外注意：相关匹配虽然只搜索 x/y/yaw，但打分是 3D 最近邻距离，z 错了评分一样崩，
         # 所以 ground 的 z 一旦不可信，xy 配准会一起废——不能只当"z 差点"处理。
-        # 这两种情况下 ground 和 plane 都不成立（z 要真修只能重建图），但至少不能让 ground
-        # 把 xy 配准一起带崩，所以自动退回 plane（恒定机体系高度）并明确报错。
+        # 这两种情况下 ground 模式都不可信。但"退回哪个"很关键，实测结论如下
+        # （docs/研究笔记_时延盆地.md §17.8，a5_z_correct.py / a5_z_fix.py，92 帧）：
+        #   - T_map_camera_init 的真实 z 恒 ≈0（-0.84..1.00m），因为地图与 LIO 同源。
+        #   - anchor（锁 T_z=const≈0）→ 19/92 帧 base>0.12；
+        #   - plane（锁机体系 z=plane_z，即 T_z=-T_cb.z）→ **84/92 帧 base>0.12**。
+        #     plane 把 T_z 设成 -T_cb.z，而 T_cb.z 在漂图上漂到 -286m，
+        #     于是 T_z 被推到 +286m，点云抬到几百米高空，xy 配准一起崩。
+        #   - Spearman(|T_cb.z|, plane 下 base)=0.989：LIO 漂多少 plane 就错多少。
+        # 所以退化时必须退回 anchor（锁偏置），绝不能退回 plane。
+        # auto_fallback_z_mode 可改为 plane 仅供特殊场景显式覆盖。
         bad_height = sensor_height > sensor_height_max
         bad_spread = ground_grid.z_spread > ground_spread_max
         if bad_height or bad_spread:
+            fallback = auto_fallback_z_mode if auto_fallback_z_mode in ("anchor", "plane") else "anchor"
             rospy.logerr("[map_localizer] 先验地图 z 不可信（%s）→ ground 模式不可用，"
-                         "自动退回 z_mode=plane（机体系 z 恒定 %.1f）。"
+                         "自动退回 z_mode=%s"
+                         "（anchor 锁 T_z 偏置≈0，实测 19/92 帧失配；plane 会 84/92 帧失配）。"
                          "要真正修 z，需重建 z 自洽的先验地图",
                          ("雷达对地高度 %.1f m 不合理（车顶 0.3~5m，地面低分位 %.1f，中位 %.1f）"
                           % (sensor_height, ground_grid.z_low, ground_grid.default))
                          if bad_height else
                          ("地面网格高低位差 %.1f m > %.1f m，局部地面随航程漂移（v4 正常图 ~4.5m）"
                           % (ground_grid.z_spread, ground_spread_max)),
-                         plane_z)
-            z_mode = "plane"
+                         fallback)
+            z_mode = fallback
         elif auto_pick:
             rospy.loginfo("[map_localizer] z_mode=auto → 选用 ground（地面网格高低位差 %.1f m ≤ %.1f、"
                           "雷达对地高度 %.2f m ≤ %.1f 均在合理范围）",
@@ -1448,7 +1480,7 @@ def main():
             # 统一锁到 "当前地面 + 雷达对地高度"，重定位也保持这个高度。
             state["T"], state["z_frozen"] = _apply_z(
                 state["T"], state["T_cb"], state["z_frozen"],
-                ground_grid, sensor_height, z_mode, map_sensor_z, plane_z)
+                ground_grid, sensor_height, z_mode, map_sensor_z, plane_z, refine_z_max)
             state["pending"] = None
             state["label"] = "TRACKING"
             rospy.loginfo("[map_localizer] 初始位姿换算完成 -> TRACKING（z_mode=%s，"
@@ -1637,7 +1669,7 @@ def main():
         # ground 令 z=地面+雷达高度。plane/anchor 都能屏蔽 LIO 的 z 漂移。
         state["T"], state["z_frozen"] = _apply_z(
             state["T"], T_cb, state["z_frozen"],
-            ground_grid, sensor_height, z_mode, map_sensor_z, plane_z)
+            ground_grid, sensor_height, z_mode, map_sensor_z, plane_z, refine_z_max)
         pts_full = pts   # Scan Context 用完整降采样扫描（描述子对密度敏感，别子采样）
         # 没有初始位姿：先试全局重定位（Scan Context 或 FPFH+RANSAC，无需手动 2D Pose）
         if not state["have"]:
@@ -1777,6 +1809,18 @@ def main():
                         cr, cs = corr_range, corr_step
                         cyr, cys = corr_yaw_range, corr_yaw_step
                         czr, czs = 0.0, recover_z_step
+                    # 精配自由度：
+                    # - 常规跟踪：按 constrain_3dof（3-DOF 锁 z）。
+                    # - 找回阶段：只解平移 (3,4)，yaw 交给相关搜索——点对面精配里 yaw 自由，
+                    #   长直走廊上能滑走几十度而不掉 inlier。
+                    # - refine 模式（z_mode=refine）：额外放开 z（含 5）。让精配自己把
+                    #   T_map_cinit.z 的 ±0.8 m 抖动修掉；实测 base>0.12 从 21%→7%
+                    #   （a5_z_fix.py，92 帧；33 帧变好 / 1 帧变差，几乎不动 xy）。
+                    _fine_dof = ((3, 4) if (state["recover_left"] > 0 and constrain_3dof)
+                                 else None)
+                    if (z_mode == "refine" and constrain_3dof
+                            and state["recover_left"] <= 0):
+                        _fine_dof = (2, 3, 4, 5)
                     T_new, inlier, rms, score, score0 = correlative_multiscale_align(
                         pts_match, local_pts, local_normals, local_tree, state["T"],
                         corr=(cr, cs), corr_yaw=(cyr, cys),
@@ -1785,11 +1829,7 @@ def main():
                         # 找回阶段要允许"搜索解优于旧初值"直接胜出，关掉"偏好初值"
                         prefer_init=(state["first"] and state["recover_left"] <= 0),
                         init_margin=reloc_init_margin,
-                        # 找回阶段精配只解平移：yaw 交给上面的相关搜索（小窗）决定。
-                        # 点对面精配里 yaw 自由，长直走廊上能滑走几十度而不掉 inlier。
-                        fine_dof=((3, 4) if (state["recover_left"] > 0 and constrain_3dof)
-                                  else None),
-                        z_range_m=czr, z_step_m=czs)
+                        fine_dof=_fine_dof, z_range_m=czr, z_step_m=czs)
                     state["score"], state["score0"] = score, score0
                 elif matcher == "open3d":
                     T_new, inlier, rms = open3d_multiscale_align(
@@ -1848,7 +1888,7 @@ def main():
                     T_commit = _median_pose(cand) if len(cand) > 1 else T_new
                     T_commit, state["z_frozen"] = _apply_z(
                         T_commit, T_cb, state["z_frozen"],
-                        ground_grid, sensor_height, z_mode, map_sensor_z, plane_z)
+                        ground_grid, sensor_height, z_mode, map_sensor_z, plane_z, refine_z_max)
                     # 3-DOF 约束下 z 不是配准自由度；plane 模式里 T_z 只是 -T_cb.z 的镜像，
                     # 用 3D 距离会把 LIO 的 z 抖动误判成"重定位跳太远"→ 改用 xy + yaw。
                     dxy, dyaw = _jump_of(state["T"], T_commit)
@@ -1904,7 +1944,7 @@ def main():
                         T_commit = cand[-1]
                         T_commit, state["z_frozen"] = _apply_z(
                             T_commit, T_cb, state["z_frozen"],
-                            ground_grid, sensor_height, z_mode, map_sensor_z, plane_z)
+                            ground_grid, sensor_height, z_mode, map_sensor_z, plane_z, refine_z_max)
                         dxy, dyaw = _jump_of(state["T"], T_commit)
                         jump_bad = (state.get("T_valid")
                                     and (dxy > max_reloc_jump or dyaw > max_reloc_jump_yaw))
@@ -1984,10 +2024,14 @@ def main():
                     if state["kf"].update(z, r_trans, r_yaw):
                         x = state["kf"].x
                         z_now = state["z_frozen"] if state["z_frozen"] is not None else 0.0
+                        # refine 模式：KF 只更新 xy/yaw，但 z 交给"锁偏置 + 精配修正"，
+                        # 用精配算出的 T_new.z 作为修正候选（_apply_z 会按 refine_z_max 门控）。
+                        if z_mode == "refine":
+                            z_now = float(T_new[2, 3])
                         state["T"] = T_from_rt(rot_z(x[2]), [x[0], x[1], z_now])
                         state["T"], state["z_frozen"] = _apply_z(
                             state["T"], T_cb, state["z_frozen"],
-                            ground_grid, sensor_height, z_mode, map_sensor_z, plane_z)
+                            ground_grid, sensor_height, z_mode, map_sensor_z, plane_z, refine_z_max)
                         state["lost_count"] = 0
                         state["reject_streak"] = 0
                         state["label"] = "TRACKING" if (inlier >= good_inlier and rms < max_rms) \
@@ -2036,7 +2080,7 @@ def main():
         # 发布前再按 z_mode 处理一次 z，保证 pose/marker/TF 一致
         state["T"], state["z_frozen"] = _apply_z(
             state["T"], T_cb_use, state["z_frozen"],
-            ground_grid, sensor_height, z_mode, map_sensor_z, plane_z)
+            ground_grid, sensor_height, z_mode, map_sensor_z, plane_z, refine_z_max)
         send_tf(stamp)
         T = state["T"]
 

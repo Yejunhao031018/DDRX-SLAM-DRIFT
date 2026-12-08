@@ -30,16 +30,28 @@ z_mode: plane          # z 策略：本图地面沿 y −4.13 m/100 m，z 自身
                         # → yaw 偏 1.0°、inlier 0.98→0.21）。这里放开 z 做 6-DOF 精配，
                         # 但对外只发水平位姿，z 不进入下游（constrain_3dof=false 配套）。
                         # 备选：ground（锁地面网格+雷达对地高度，跟随地形起伏，要求地图 z 自洽）。
+                        # 备选：anchor（首次初始化后锁 T_map_cinit.z 偏置）——漂图上最稳。
+                        # 备选：refine（anchor + 精配放开 z 在 ±refine_z_max 内自校正）——
+                        #        实测 loc_robust 漂图上 base>0.12 从 22%→9%（§17.11）。
+                        # ⚠ plane 在"地图 z 大幅漂移"的图上会灾难：本 repo 的
+                        #   loc_robust_1123_222906 图 T_cb.z 漂到 −286m，plane 令
+                        #   T_z=−T_cb.z 被推到 +286m，91/92 帧失配。那种图请用 anchor/refine。
 plane_z: 0.0           # plane 用：平地机体系 z（地图起点 0；半平地按实地设）
                         # 注意：plane 只适合真正平坦的场地；本人实测 v4 地图地面从 0 爬到 ~4.5m，
                         # 用 plane 会导致 z 误差随航程线性累积（实测均值 0.37m→4.6m）
+refine_z_max: 1.0      # refine 用：精配算出的 z 修正与 anchor 偏置相差超过此值 (m) 就不采纳。
+                        # 实测 T_map_cinit.z 真值抖动在 ±0.8m 内，取 1.0m 可覆盖（§17.8）
 map_sensor_z: 0.0       # anchor 用：地图起点传感器 z（v4 约 0.0）
 sensor_height: 0.0      # ground 用：雷达对地高度(m)；0=自动用地面网格低分位（v4 实测自动推 1.54m）
 ground_grid_res: 1.0    # ground 用：地面高度网格分辨率(m)
 ground_spread_max: 30.0 # ground 防呆：地面网格高低位差超过此值(m) → 判定先验地图 z 已漂，
-                        #            自动退回 plane 并报错（v4 正常图 12.4m）
-sensor_height_max: 5.0  # ground 防呆：派生雷达对地高度超过此值(m) → 同上退回 plane
+                        #            自动退回 auto_fallback_z_mode 并报错（v4 正常图 12.4m）
+sensor_height_max: 5.0  # ground 防呆：派生雷达对地高度超过此值(m) → 同上退回 fallback
                         #            （实测漂图地面低分位 -246m → 高度 220m）
+auto_fallback_z_mode: anchor # ground 不可信时退回的模式。必须 anchor，不能 plane：
+                        # 漂图上 T_map_cinit 真实 z 恒≈0，anchor 锁≈0 → 19/92 帧失配；
+                        # plane 令 T_z=-T_cb.z，T_cb.z 漂到 -286m → 84/92 帧失配
+                        # （Spearman 0.989，见 docs/研究笔记_时延盆地.md §17.8）
 project_output_3dof: true # /localization/pose 和 marker 输出水平位姿（roll/pitch=0）；
                           # TF/扫描仍保留雷达安装倾角，扫描对齐不受影响
 filter_ground: true   # 地面过滤：删水平面点只留竖直结构（室外路面无特征，开了可能更准）
