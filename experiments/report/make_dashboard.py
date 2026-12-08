@@ -16,6 +16,11 @@ def L(p):
 A3   = L("experiments/a3/a3_final.json")        # 重跑版（绕自身 + σ 耦合）
 A3O  = L("experiments/a3/a3_final_OLD.json")    # 旧版（含两个 bug），保留做对照
 A3_OFFS = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+Z_CORRECT = L("experiments/a5/a5_z_correct.json")   # z 机制权威（真实数据）
+Z_FIX     = L("experiments/a5/a5_z_fix.json")       # z 修复方案对照
+Z_REFINE  = L("experiments/a5/a5_z_refine.json")    # refine 端到端验证
+Z_CL      = L("experiments/a5/a5_z_closedloop.json")  # 闭环回放 LOST/inlier
+Z_THR = 0.12
 
 
 def a3_curve(a3, off, subset="all"):
@@ -73,6 +78,37 @@ HS = [0.25, 0.50, 0.75, 1.00, 1.50, 2.00]
 
 def pct(x):
     return f"{x*100:.0f}%"
+
+
+# ============================================================
+#  z 维统计（全部从 JSON 算）
+# ============================================================
+def z_stats(rows, key):
+    """给定 rows 与误差字段名，返回 base>0.12 的帧数与误差分位。"""
+    import numpy as np
+    a = np.array([r[key] for r in rows], dtype=float)
+    bad = int((a > Z_THR).sum())
+    return dict(n=len(a), bad=bad, rate=bad / len(a),
+                p50=float(np.median(a)),
+                p90=float(np.percentile(a, 90)),
+                mx=float(a.max()))
+
+
+def z_spearman():
+    """Spearman(|T_cb.z|, plane 下 base)——验证 plane 错多少由 LIO 漂多少决定。"""
+    import numpy as np
+    from scipy.stats import spearmanr
+    rows = Z_CORRECT["rows"]
+    zcb = np.array([abs(r["zcb"]) for r in rows], dtype=float)
+    ep = np.array([r["e_plane"] for r in rows], dtype=float)
+    rho, p = spearmanr(zcb, ep)
+    return float(rho), float(p)
+
+
+def z_true_range():
+    import numpy as np
+    z = np.array([r["true_tz"] for r in Z_CORRECT["rows"]], dtype=float)
+    return float(z.min()), float(z.max())
 
 # ============================================================
 #  SVG 图表工具
@@ -475,6 +511,8 @@ td.num { text-align:right; font-family:ui-monospace,SFMono-Regular,Menlo,monospa
 .p-warn { background:#f59e0b22; color:#fbbf24; border:1px solid #f59e0b44; }
 .p-bad { background:#ef444422; color:#f87171; border:1px solid #ef444444; }
 .p-info { background:#2dd4bf22; color:#5eead4; border:1px solid #2dd4bf44; }
+.okc { color:#4ade80; font-weight:600; }
+.badc { color:#f87171; font-weight:600; }
 .pillrow { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0 0; }
 .kpi { display:flex; gap:14px; flex-wrap:wrap; }
 .kpi > div { flex:1; min-width:150px; background:#0d1117; border:1px solid #21262d;
@@ -539,8 +577,8 @@ A('<div class="sub">fast_livo2_ws · 2026-12-08 · 数据源：experiments/ 下�
 A('<div class="pillrow">'
   '<span class="pill p-ok">失效机制 已定稿</span>'
   '<span class="pill p-ok">两个缺陷 已定位/已修</span>'
-  '<span class="pill p-warn">A3 核心数字 待重跑</span>'
-  '<span class="pill p-warn">A2 ROC 待重跑</span>'
+  '<span class="pill p-ok">A3 / A2 已重跑</span>'
+  '<span class="pill p-warn">z 维 本轮定位真 bug 并修复</span>'
   '<span class="pill p-info">A4 负结果 可用</span>'
   '</div>')
 
@@ -817,8 +855,105 @@ A('<div class="figcap">只用 rms 就够，inlier 没带来额外收益（两行
   '<code>rms_thresh ≈ 1.05 × rms_success_p99</code>」，不能当通用常数。</div>')
 A('</div>')
 
+# ---------- z 维 ----------
+_zc_true  = z_stats(Z_CORRECT["rows"], "e_true")
+_zc_anch  = z_stats(Z_CORRECT["rows"], "e_anchor")
+_zc_plane = z_stats(Z_CORRECT["rows"], "e_plane")
+_zr_anch  = z_stats(Z_REFINE["rows"], "e_anchor")
+_zr_ref   = z_stats(Z_REFINE["rows"], "e_refine")
+_zr_plane = z_stats(Z_REFINE["rows"], "e_plane")
+_zr_orc   = z_stats(Z_REFINE["rows"], "e_oracle")
+_zrho, _zp = z_spearman()
+_zmin, _zmax = z_true_range()
+
+
+def _zrow(label, st, good, bold=False, extra=""):
+    nm = f"<b>{label}</b>" if bold else label
+    cls = "okc" if good else "badc"
+    return (f'<tr><td>{nm}</td><td class="{cls}">{st["bad"]} / {st["n"]}'
+            f' ({pct(st["rate"])})</td><td>{st["p50"]:.3f}</td>'
+            f'<td>{st["p90"]:.3f}</td>{extra}</tr>')
+
+
+A('<h2>10 · z 维：一个必须撤回的判断，和一个线上真 bug</h2>')
+A('<div class="card">')
+A(f'<p>本轮先得出「z 是独立弱点、要跟随 LIO」，随后用数据推翻了自己：'
+  f'这份图的 <code>T_map_cinit</code> 真实 z <b>恒 ≈0</b>'
+  f'（{_zmin:.2f}…{_zmax:.2f} m，{Z_CORRECT["n"]} 帧实测），'
+  f'真正的问题不是「z 漂了要跟随」，而是「<b>z_mode 选错把 z 推到几百米外</b>」。</p>')
+A('</div>')
+
+A('<div class="card"><h3 style="margin-top:0">三个位姿的真实身份（用「最近地图点距离」钉死）</h3>')
+A('<table><tr><th>量</th><th>身份</th><th>z 行为</th></tr>')
+A('<tr><td><code>lidar_poses.txt</code></td><td>T_map_body（车体位姿）</td>'
+  '<td>0 → −298 m（建图 z 漂移）</td></tr>')
+A('<tr><td><code>/aft_mapped_to_init</code></td><td>T_cinit_body（LIO 原始）</td>'
+  '<td>0 → −286 m（同一个漂移）</td></tr>')
+A(f'<tr><td><code>T_map_cinit</code></td><td>配准真正要解的量</td>'
+  f'<td><b>恒 ≈0（{_zmin:.2f}…{_zmax:.2f} m）</b></td></tr>')
+A('</table>')
+A('<p class="dim">验证：把 lidar_poses 当位置查最近地图点 → 0.38–0.83 m（是车体在结构里）；'
+  '若当 T_map_cinit 用再乘 T_cb 得 body → tk=290 时离最近点 304 m（子图取空）。</p>')
+A('</div>')
+
+A('<div class="card"><h3 style="margin-top:0">z_mode 选错的代价（真实数据，不注入）</h3>')
+A('<table><tr><th>z_mode</th><th>base &gt; 0.12 帧</th><th>p50</th><th>p90</th></tr>')
+A(_zrow('真值（T_map_body@inv(T_cb)）', _zc_true, True))
+A(_zrow('anchor（锁 const ≈0）', _zc_anch, True, bold=True))
+A(_zrow('plane（锁机体系 = −T_cb.z）', _zc_plane, False))
+A('</table>')
+A(f'<p class="dim">Spearman(|T_cb.z|, plane 下 base) = {_zrho:.3f}（p = {_zp:.0e}）：'
+  f'LIO 漂多少，plane 就错多少。A3 里 20 个高 base 帧的真因就是 '
+  f'<code>z_mode=auto</code> 在这张图上退回了 plane。</p>')
+A('</div>')
+
+_cla, _clr, _clp = Z_CL["anchor"], Z_CL["refine"], Z_CL["plane"]
+
+
+def _cl_row(label, d, good, bold=False):
+    nm = f"<b>{label}</b>" if bold else label
+    lost_cls = "okc" if good else "badc"
+    inl_cls = "okc" if d["inlier"] >= 0.9 else "badc"
+    return (f'<tr><td>{nm}</td><td>{d["tracking"]}</td>'
+            f'<td class="{lost_cls}">{d["lost"]}</td>'
+            f'<td class="{inl_cls}">{d["inlier"]:.2f}</td>'
+            f'<td>{d["new_p95"]:.2f} m</td></tr>')
+
+
+A(f'<div class="card"><h3 style="margin-top:0">闭环回放：旧 auto→plane 会丢 {_clp["lost"]} 帧'
+  f'（{_clp["frames"]} 帧）</h3>')
+A('<table><tr><th>z_mode</th><th>TRACKING</th><th>LOST</th><th>inlier</th><th>p95 误差</th></tr>')
+A(_cl_row('anchor', _cla, True))
+A(_cl_row('refine（新增）', _clr, True, bold=True))
+A(_cl_row('plane（旧 auto 坏退回）', _clp, False))
+A('</table>')
+A('<p class="dim">这是结构性差异（不是噪音）：plane 把 T_z 推到几百米外，子图取空 → inlier 崩 → LOST。'
+  '修复后 LOST 归零。</p>')
+A('</div>')
+
+A('<div class="card"><h3 style="margin-top:0">修复 1：坏图退回 anchor（真 bug）</h3>')
+A(f'<p><code>z_mode=auto</code> 判 <code>bad_height/bad_spread</code> 时原退回 <code>plane</code>，'
+  f'改为退回 <code>auto_fallback_z_mode</code>（默认 <code>anchor</code>）。'
+  f'依据：漂图 anchor {_zc_anch["bad"]}/{_zc_anch["n"]}、plane {_zc_plane["bad"]}/{_zc_plane["n"]}。'
+  f'plane 只适合「平坦且 z 不漂」的图（v4）。</p>')
+A('</div>')
+
+A('<div class="card"><h3 style="margin-top:0">修复 2：新增 z_mode=refine（精配放开 z）</h3>')
+A('<p>anchor 锁偏置 + 精配把 z 在 ±<code>refine_z_max</code>(1.0 m) 内自校正，超容差回落。'
+  '不是「搜索加 z」——搜索步长 0.5 m 比剩下坏帧的 z 偏差还大，搜不到；'
+  '精配是连续优化，能解亚步长误差。端到端走真实函数验证：</p>')
+A('<table><tr><th>配置</th><th>base&gt;0.12 帧</th><th>p50</th><th>p90</th></tr>')
+A(_zrow('anchor（正确基线）', _zr_anch, True))
+A(_zrow('refine（新增）', _zr_ref, _zr_ref["rate"] < _zr_anch["rate"], bold=True))
+A(_zrow('plane（旧 auto 坏退回）', _zr_plane, False))
+A(_zrow('oracle（真值 z 上界）', _zr_orc, True))
+A('</table>')
+A('<p class="dim">代价：精配多一个自由度，几乎零额外耗时（点对面本来就解 6×6 法方程，dof 只是选活跃列）。'
+  '风险：xy 大偏移时 z 乱跑 → 用 refine_z_max 门控挡住。</p>')
+A('</div>')
+
 # ---------- 待办 ----------
-A('<h2>10 · 当前状态与待办</h2>')
+A('<h2>11 · 当前状态与待办</h2>')
 A('<div class="card"><table>')
 A('<tr><th>部分</th><th>状态</th><th>说明</th></tr>')
 TODO = [
@@ -827,6 +962,8 @@ TODO = [
     ("实时性（≈ 61 ms）", "p-ok", "可用", "粗搜 14.9 + 精配 46.5"),
     ("A2 验收 ROC", "p-ok", "已重跑", "成功率 82%，rms≤0.12 已重标定并验证为拐点"),
     ("A4 盆地非地点属性", "p-ok", "可用", "ICC −0.22/−0.50 → 不能离线建场"),
+    ("z 维真 bug（auto 退回 plane）", "p-ok", "已修", "退回 anchor；闭环 LOST 829→0"),
+    ("z_mode=refine", "p-ok", "已落地", "精配放开 z，22%→9%，逼近 oracle 7%"),
     ("两个缺陷本身", "p-ok", "已定稿", "杠杆项解析式 + 步长/σ 耦合，可写论文"),
     ("代码修正", "p-ok", "已落地", "5 处，自检通过"),
 ]
@@ -839,7 +976,7 @@ A('<div class="card"><h3 style="margin-top:0">下一步（按优先级）</h3>')
 A('<ul class="tight">')
 A('<li><b>更新论文草稿</b>：把 §12.4/§14 的新数字写进 <code>DRAFT_v4.md</code>，'
   '并把两个缺陷写成方法章的一节（可复现的工程正确性）</li>')
-A('<li>评估 z 维：距离场对 z 几乎无约束（dz=5 m 仍有 32% 分），是独立弱点</li>')
+A('<li>z 维已定位并修复（真 bug + refine 模式）；剩余 8 帧坏在深漂移尾段，属数据/建图残差</li>')
 A('<li>补 A1 真实延迟闭环（需新采数据，不能用注入偏移替代）</li>')
 A('<li>A5 消融重跑（现数字受两个缺陷污染，预期 full 配置会明显好于 12.5%）</li>')
 A('<li>转 IEEEtran LaTeX，<code>tectonic</code> 编译，逐页目检</li>')

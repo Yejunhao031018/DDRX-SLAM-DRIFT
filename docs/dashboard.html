@@ -32,6 +32,8 @@ td.num { text-align:right; font-family:ui-monospace,SFMono-Regular,Menlo,monospa
 .p-warn { background:#f59e0b22; color:#fbbf24; border:1px solid #f59e0b44; }
 .p-bad { background:#ef444422; color:#f87171; border:1px solid #ef444444; }
 .p-info { background:#2dd4bf22; color:#5eead4; border:1px solid #2dd4bf44; }
+.okc { color:#4ade80; font-weight:600; }
+.badc { color:#f87171; font-weight:600; }
 .pillrow { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0 0; }
 .kpi { display:flex; gap:14px; flex-wrap:wrap; }
 .kpi > div { flex:1; min-width:150px; background:#0d1117; border:1px solid #21262d;
@@ -81,7 +83,7 @@ a { color:#58a6ff; }
 </style></head><body><div class="wrap">
 <h1>延迟位移下的配准恢复 · 实验看板</h1>
 <div class="sub">fast_livo2_ws · 2026-12-08 · 数据源：experiments/ 下的 JSON，本页由 <code>experiments/report/make_dashboard.py</code> 生成</div>
-<div class="pillrow"><span class="pill p-ok">失效机制 已定稿</span><span class="pill p-ok">两个缺陷 已定位/已修</span><span class="pill p-warn">A3 核心数字 待重跑</span><span class="pill p-warn">A2 ROC 待重跑</span><span class="pill p-info">A4 负结果 可用</span></div>
+<div class="pillrow"><span class="pill p-ok">失效机制 已定稿</span><span class="pill p-ok">两个缺陷 已定位/已修</span><span class="pill p-ok">A3 / A2 已重跑</span><span class="pill p-warn">z 维 本轮定位真 bug 并修复</span><span class="pill p-info">A4 负结果 可用</span></div>
 <div class="card" id="livecard" style="margin-top:14px">
 <h3 style="margin-top:0">现在在做什么</h3>
 <div id="livebar" class="live"><span class="dot d-idle"></span><span class="task" id="livetask">未在运行</span><span class="meta" id="livemeta"></span><span class="pbar" style="display:none"><i id="livefill" style="width:0%"></i></span></div>
@@ -221,7 +223,48 @@ a { color:#58a6ff; }
 </table>
 <div class="figcap">只用 rms 就够，inlier 没带来额外收益（两行完全相同）。<br><b>必须强调</b>：<code>rms ≤ 0.12</code> 与地图体素 0.25 m、<code>max_dist=0.4</code>、迭代 30 次全部耦合，换配置就平移。论文里要写成「本文配置下 rms 经验拐点为 0.12 m，可迁移表述是 <code>rms_thresh ≈ 1.05 × rms_success_p99</code>」，不能当通用常数。</div>
 </div>
-<h2>10 · 当前状态与待办</h2>
+<h2>10 · z 维：一个必须撤回的判断，和一个线上真 bug</h2>
+<div class="card">
+<p>本轮先得出「z 是独立弱点、要跟随 LIO」，随后用数据推翻了自己：这份图的 <code>T_map_cinit</code> 真实 z <b>恒 ≈0</b>（-0.84…1.00 m，92 帧实测），真正的问题不是「z 漂了要跟随」，而是「<b>z_mode 选错把 z 推到几百米外</b>」。</p>
+</div>
+<div class="card"><h3 style="margin-top:0">三个位姿的真实身份（用「最近地图点距离」钉死）</h3>
+<table><tr><th>量</th><th>身份</th><th>z 行为</th></tr>
+<tr><td><code>lidar_poses.txt</code></td><td>T_map_body（车体位姿）</td><td>0 → −298 m（建图 z 漂移）</td></tr>
+<tr><td><code>/aft_mapped_to_init</code></td><td>T_cinit_body（LIO 原始）</td><td>0 → −286 m（同一个漂移）</td></tr>
+<tr><td><code>T_map_cinit</code></td><td>配准真正要解的量</td><td><b>恒 ≈0（-0.84…1.00 m）</b></td></tr>
+</table>
+<p class="dim">验证：把 lidar_poses 当位置查最近地图点 → 0.38–0.83 m（是车体在结构里）；若当 T_map_cinit 用再乘 T_cb 得 body → tk=290 时离最近点 304 m（子图取空）。</p>
+</div>
+<div class="card"><h3 style="margin-top:0">z_mode 选错的代价（真实数据，不注入）</h3>
+<table><tr><th>z_mode</th><th>base &gt; 0.12 帧</th><th>p50</th><th>p90</th></tr>
+<tr><td>真值（T_map_body@inv(T_cb)）</td><td class="okc">5 / 92 (5%)</td><td>0.017</td><td>0.064</td></tr>
+<tr><td><b>anchor（锁 const ≈0）</b></td><td class="okc">19 / 92 (21%)</td><td>0.033</td><td>0.288</td></tr>
+<tr><td>plane（锁机体系 = −T_cb.z）</td><td class="badc">84 / 92 (91%)</td><td>11.363</td><td>106.034</td></tr>
+</table>
+<p class="dim">Spearman(|T_cb.z|, plane 下 base) = 0.989（p = 7e-76）：LIO 漂多少，plane 就错多少。A3 里 20 个高 base 帧的真因就是 <code>z_mode=auto</code> 在这张图上退回了 plane。</p>
+</div>
+<div class="card"><h3 style="margin-top:0">闭环回放：旧 auto→plane 会丢 829 帧（2769 帧）</h3>
+<table><tr><th>z_mode</th><th>TRACKING</th><th>LOST</th><th>inlier</th><th>p95 误差</th></tr>
+<tr><td>anchor</td><td>2757</td><td class="okc">0</td><td class="okc">0.99</td><td>0.06 m</td></tr>
+<tr><td><b>refine（新增）</b></td><td>2757</td><td class="okc">0</td><td class="okc">0.99</td><td>0.05 m</td></tr>
+<tr><td>plane（旧 auto 坏退回）</td><td>1043</td><td class="badc">829</td><td class="badc">0.46</td><td>0.36 m</td></tr>
+</table>
+<p class="dim">这是结构性差异（不是噪音）：plane 把 T_z 推到几百米外，子图取空 → inlier 崩 → LOST。修复后 LOST 归零。</p>
+</div>
+<div class="card"><h3 style="margin-top:0">修复 1：坏图退回 anchor（真 bug）</h3>
+<p><code>z_mode=auto</code> 判 <code>bad_height/bad_spread</code> 时原退回 <code>plane</code>，改为退回 <code>auto_fallback_z_mode</code>（默认 <code>anchor</code>）。依据：漂图 anchor 19/92、plane 84/92。plane 只适合「平坦且 z 不漂」的图（v4）。</p>
+</div>
+<div class="card"><h3 style="margin-top:0">修复 2：新增 z_mode=refine（精配放开 z）</h3>
+<p>anchor 锁偏置 + 精配把 z 在 ±<code>refine_z_max</code>(1.0 m) 内自校正，超容差回落。不是「搜索加 z」——搜索步长 0.5 m 比剩下坏帧的 z 偏差还大，搜不到；精配是连续优化，能解亚步长误差。端到端走真实函数验证：</p>
+<table><tr><th>配置</th><th>base&gt;0.12 帧</th><th>p50</th><th>p90</th></tr>
+<tr><td>anchor（正确基线）</td><td class="okc">20 / 92 (22%)</td><td>0.034</td><td>0.621</td></tr>
+<tr><td><b>refine（新增）</b></td><td class="okc">8 / 92 (9%)</td><td>0.019</td><td>0.070</td></tr>
+<tr><td>plane（旧 auto 坏退回）</td><td class="badc">84 / 92 (91%)</td><td>10.849</td><td>106.037</td></tr>
+<tr><td>oracle（真值 z 上界）</td><td class="okc">6 / 92 (7%)</td><td>0.018</td><td>0.065</td></tr>
+</table>
+<p class="dim">代价：精配多一个自由度，几乎零额外耗时（点对面本来就解 6×6 法方程，dof 只是选活跃列）。风险：xy 大偏移时 z 乱跑 → 用 refine_z_max 门控挡住。</p>
+</div>
+<h2>11 · 当前状态与待办</h2>
 <div class="card"><table>
 <tr><th>部分</th><th>状态</th><th>说明</th></tr>
 <tr><td>失效机制（盆地 ≈ 1 m）</td><td><span class="pill p-ok">可用</span></td><td class="dim">纯 ICP 性质，不受搜索缺陷影响</td></tr>
@@ -229,13 +272,15 @@ a { color:#58a6ff; }
 <tr><td>实时性（≈ 61 ms）</td><td><span class="pill p-ok">可用</span></td><td class="dim">粗搜 14.9 + 精配 46.5</td></tr>
 <tr><td>A2 验收 ROC</td><td><span class="pill p-ok">已重跑</span></td><td class="dim">成功率 82%，rms≤0.12 已重标定并验证为拐点</td></tr>
 <tr><td>A4 盆地非地点属性</td><td><span class="pill p-ok">可用</span></td><td class="dim">ICC −0.22/−0.50 → 不能离线建场</td></tr>
+<tr><td>z 维真 bug（auto 退回 plane）</td><td><span class="pill p-ok">已修</span></td><td class="dim">退回 anchor；闭环 LOST 829→0</td></tr>
+<tr><td>z_mode=refine</td><td><span class="pill p-ok">已落地</span></td><td class="dim">精配放开 z，22%→9%，逼近 oracle 7%</td></tr>
 <tr><td>两个缺陷本身</td><td><span class="pill p-ok">已定稿</span></td><td class="dim">杠杆项解析式 + 步长/σ 耦合，可写论文</td></tr>
 <tr><td>代码修正</td><td><span class="pill p-ok">已落地</span></td><td class="dim">5 处，自检通过</td></tr>
 </table></div>
 <div class="card"><h3 style="margin-top:0">下一步（按优先级）</h3>
 <ul class="tight">
 <li><b>更新论文草稿</b>：把 §12.4/§14 的新数字写进 <code>DRAFT_v4.md</code>，并把两个缺陷写成方法章的一节（可复现的工程正确性）</li>
-<li>评估 z 维：距离场对 z 几乎无约束（dz=5 m 仍有 32% 分），是独立弱点</li>
+<li>z 维已定位并修复（真 bug + refine 模式）；剩余 8 帧坏在深漂移尾段，属数据/建图残差</li>
 <li>补 A1 真实延迟闭环（需新采数据，不能用注入偏移替代）</li>
 <li>A5 消融重跑（现数字受两个缺陷污染，预期 full 配置会明显好于 12.5%）</li>
 <li>转 IEEEtran LaTeX，<code>tectonic</code> 编译，逐页目检</li>

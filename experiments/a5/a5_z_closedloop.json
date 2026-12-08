@@ -1,0 +1,35 @@
+{
+ "anchor": {
+  "new_mean": 0.03,
+  "new_median": 0.01,
+  "new_p95": 0.06,
+  "new_max": 0.93,
+  "lost": 0,
+  "tracking": 2757,
+  "inlier": 0.99,
+  "good_segment": 1143,
+  "frames": 2769
+ },
+ "refine": {
+  "new_mean": 0.03,
+  "new_median": 0.02,
+  "new_p95": 0.05,
+  "new_max": 0.93,
+  "lost": 0,
+  "tracking": 2757,
+  "inlier": 0.99,
+  "good_segment": 1143,
+  "frames": 2769
+ },
+ "plane": {
+  "new_mean": 0.09,
+  "new_median": 0.03,
+  "new_p95": 0.36,
+  "new_max": 0.93,
+  "lost": 829,
+  "tracking": 1043,
+  "inlier": 0.46,
+  "good_segment": 1143,
+  "frames": 2769
+ }
+}
