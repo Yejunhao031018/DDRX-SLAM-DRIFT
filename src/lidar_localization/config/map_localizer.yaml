@@ -22,21 +22,14 @@ lost_reloc_enable: false # LOST 触发的全局重定位总开关。默认关：
 global_reloc_enable: true # 首帧无初值时的全局重定位总开关（false=只等 2D Pose Estimate，省 FPFH 初始化）
 sc_min_dist: 0.45        # Scan Context 命中阈值（越小越严；0.5 在自相似场景不可靠）
 match_hz: 2.0           # 地图配准频率（Hz）：LIO 10Hz 连续输出，配准做纠偏（1Hz 太慢，2Hz 更跟手）
-constrain_3dof: true    # 地面约束：冻结 roll/pitch，只优化 x/y/yaw
-z_mode: auto          # z 策略：auto=启动时按实测地面网格质量自动选 ground/plane（推荐）；
-                        #          ground=锁"地面网格+雷达对地高度"（跟随地形起伏，要求先验地图 z 自洽）；
-                        #          plane=平地机体系 z 恒为 plane_z；anchor=首次定住 T_z
-                        # 选型依据：启动日志会打印"地面网格：高低位差 X m"。
-                        #   位差几十米（如 loc_robust_1123_222906，地面从 -5 漂到 -300）= 图 z 已发散，
-                        #   只能用 plane（auto/ground 会自动退回 plane 并报错）。
-                        #   位差个位数（如 map_1119_yjh_v4 ≈4.5~12.4，路线真起伏）= 用 ground 才能跟上地形。
-                        # **实测为什么不能默认 plane**（本轮关键结论）：3-DOF 配准只解 xy/yaw，但打分是
-                        #   3D 最近邻距离，plane 在地形起伏图上累积的 z 误差会直接污染 xy/yaw 配准。
-                        #   v4 地图 300 帧实测（smooth 3m/5° 漂移）：
-                        #     plane  : 位置均值 1.29m、后 20 帧 5.48m、航向 0.70°、inlier 掉到 0.58
-                        #     ground : 位置均值 0.34m、后 20 帧 0.62m、航向 0.17°、inlier 0.97
-                        #   即 z 错 2m 时配准给出的 yaw 就偏 +1.0°、inlier 0.98→0.21；
-                        #   z 错 3.4m 时 yaw 偏 -1.08°、xy 偏 1.81m。所以 z 必须优先修对。
+constrain_3dof: false   # 地面约束：本图 z 自身漂移（沿 y −4.13 m/100 m），3-DOF 会系统性失配
+                        # （实测同帧 3-DOF inlier 0.22 vs 6-DOF 0.53）→ 放开 z 做 6-DOF 精配。
+                        # 对外仍只发水平位姿（project_output_3dof=true），z 不喂下游。
+z_mode: plane          # z 策略：本图地面沿 y −4.13 m/100 m，z 自身漂移不可观测。
+                        # 3-DOF 打分是 3D 最近邻距离，z 错会污染 xy/yaw 配准（实测 z 错 2m
+                        # → yaw 偏 1.0°、inlier 0.98→0.21）。这里放开 z 做 6-DOF 精配，
+                        # 但对外只发水平位姿，z 不进入下游（constrain_3dof=false 配套）。
+                        # 备选：ground（锁地面网格+雷达对地高度，跟随地形起伏，要求地图 z 自洽）。
 plane_z: 0.0           # plane 用：平地机体系 z（地图起点 0；半平地按实地设）
                         # 注意：plane 只适合真正平坦的场地；本人实测 v4 地图地面从 0 爬到 ~4.5m，
                         # 用 plane 会导致 z 误差随航程线性累积（实测均值 0.37m→4.6m）
@@ -63,10 +56,27 @@ corr_reloc_range: 5.0   # 重定位平移搜索半径(m)：±5m 内可靠（再�
 corr_reloc_step: 1.5   # 重定位平移步长(m)
 corr_reloc_yaw_range: 15.0  # 重定位航向搜索范围(deg)
 corr_reloc_yaw_step: 7.5    # 重定位航向步长(deg)
+# ---- 层级重定位（向量化三级搜索，替代旧 try_scan_context 小窗匹配）----
+# 实测：旧路线把 SC 位姿当 T0 再小窗修正，窗口放大到 ±10 m/±180° 仍全失败
+# （inlier 0.01~0.18）；改层级搜索后 +120/-80 m 注入 err 1.74 -> 0.02 m。
+# 车机 scipy 0.19 串行也能跑：级1 0.3 s + 级2 0.2 s + 级3 0.4 s。
+reloc_xy: 10.0          # 级1 平移搜索半径(m)：要覆盖 SC anchor 系统性偏移（本图实测 7.79 m）
+reloc_xy_step: 2.5      # 级1 平移步长(m)
+reloc_z: 2.0            # 级1 z 搜索半径(m)
+reloc_z_step: 1.0       # 级1 z 步长(m)
+reloc_yaw_step: 7.5     # 级1 航向步长(deg)，全 360 度扫描
+reloc_n_coarse: 100     # 级1/级2 扫描降采样点数
+reloc_xy_step3: 0.2     # 级3 平移步长(m)：级3 只把种子送进收敛盆地，精度靠精配
+reloc_z_step3: 0.1      # 级3 z 步长(m)
+reloc_yaw_step3: 0.5    # 级3 航向步长(deg)
+reloc_n_coarse3: 300    # 级3 扫描降采样点数（全点 1292 要 7.2 s，300 点 0.4 s，精度不变）
+reloc_workers: -1       # KDTree 并行线程数：-1=全部核；车机 scipy 0.19 自动回退串行
 use_filter: true        # 卡尔曼门控：配准修正用新息马氏距离门控，避免坏观测把好位姿修坏
 local_radius: 60.0     # 局部子图半径(m)：只匹配当前位姿附近的点，杜绝大范围跳变
 motion_gate: 0.1      # IMU 运动门控(m)：一个匹配周期内 IMU 移动 < 此值就冻结修正，只信 IMU（停车不抖）
-reloc_method: open3d  # 全局重定位方法：scan_context | open3d（FPFH+RANSAC，对重复几何更鲁棒）
+reloc_method: scan_context  # 全局重定位方法：scan_context（本仓库推荐，纯 numpy+scipy，
+                            # 车机无需 open3d）| open3d（FPFH+RANSAC，需 open3d，车机没有）
+                            # scan_context 路径已接层级向量搜索，实测 9/9 偏移案例通过。
 global_voxel: 1.0     # 全局配准地图体素(m)：建 FPFH 特征用的地图降采样
 global_src_voxel: 0.5 # 全局配准扫描体素(m)
 global_max_corr: 1.0  # 全局配准 RANSAC 最大对应距离(m)

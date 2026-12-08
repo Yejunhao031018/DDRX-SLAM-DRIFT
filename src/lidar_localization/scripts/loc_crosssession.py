@@ -106,31 +106,36 @@ def grid_search(T0, pts, tree, gate_dist, dz_list, dyaw_list, dxy_list):
     return best_T, best_inl
 
 
-def _kdtree_query(tree, pts, workers=-1):
+def _kdtree_query(tree, pts, workers=-1, gate=None):
     """cKDTree.query 的跨版本并行封装。
 
     scipy >= 1.6 用 workers=-1，1.2~1.5 用 n_jobs=-1，更早（车机 0.19.1）只能串行。
     返回 (distances, indices)。并行在小机上可把大窗粗搜从 ~50s 压到 ~4s，
     且结果与串行完全一致（仅并行执行，不改距离计算）。
+
+    **上界剪枝（实测 2026-12-08）**：级 1 的候选点大量落在离地图很远的位置，
+    普通 query 无法提前剪枝（远点比近点慢一个数量级）。加 distance_upper_bound=gate
+    后远点直接返回 inf，因为最终判定本来就是 d < gate，**结果完全不变**。
     """
+    kw = {} if gate is None else {"distance_upper_bound": gate}
     if workers:
-        for kw in ("workers", "n_jobs"):
+        for name in ("workers", "n_jobs"):
             try:
-                return tree.query(pts, k=1, **{kw: workers})
+                return tree.query(pts, k=1, **dict(kw, **{name: workers}))
             except TypeError:
                 continue
-    return tree.query(pts, k=1)
+    return tree.query(pts, k=1, **kw)
 
 
 def _vec_inlier(P, offs, tree, gate, workers=-1):
     """向量化：P (N,3) 基准点，offs (K,3) 平移候选，返回 (K,) 各候选的 inlier。
 
     一次性把 K×N 个点送进 KDTree，比逐候选循环快 1~2 个数量级；再叠加并行查询
-    后大窗粗搜（级 1: 48 yaw × 567 offset × 120 点 ≈ 3.26M 次）从 ~47s 降到 ~3s。
+    和距离上界剪枝后，大窗粗搜从 ~47s 降到秒级。
     """
     K, N = len(offs), len(P)
     pts = (P[None, :, :] + offs[:, None, :]).reshape(-1, 3)
-    d, _ = _kdtree_query(tree, pts, workers)
+    d, _ = _kdtree_query(tree, pts, workers, gate)
     return (d < gate).reshape(K, N).mean(1)
 
 

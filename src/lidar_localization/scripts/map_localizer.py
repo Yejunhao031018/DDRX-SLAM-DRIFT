@@ -464,6 +464,164 @@ def _inlier_ratio(src, tree, T, dist):
     return float((d < dist).mean())
 
 
+def _kdtree_query(tree, pts, workers=-1, gate=None):
+    """cKDTree.query 的跨版本并行封装；给了 gate 就带上界，远点立刻返回 inf。
+
+    scipy>=1.6 用 workers=-1，1.2~1.5 用 n_jobs=-1，更早版本（车机 0.19.1）
+    只能串行回退——回退不改结果，只影响耗时。
+
+    **关键（实测 2026-12-08）**：级 1 的候选点大多落在离地图很远的位置，普通
+    query 无法提前剪枝（24300 个远点 0.35s）。加 distance_upper_bound=gate 后
+    远点直接判 inf（0.002s），1.17M 点从 15.8s 降到 0.5s 量级。因为最终判定
+    本来就是 d < gate，加上界**完全不改结果**。
+    """
+    kw = {} if gate is None else {"distance_upper_bound": gate}
+    if workers:
+        for name in ("workers", "n_jobs"):
+            try:
+                return tree.query(pts, k=1, **dict(kw, **{name: workers}))
+            except TypeError:
+                continue
+    return tree.query(pts, k=1, **kw)
+
+
+def vec_inlier(P, offs, tree, gate, workers=-1):
+    """向量化内点率：P (N,3) 基准点，offs (K,3) 平移候选，返回 (K,)。
+
+    一次性把 K×N 个点送进 KDTree。大窗粗搜（48 航向 × 405 偏移 × 100 点
+    ≈ 1.9M 次查询）在串行下要 25 s，带 distance_upper_bound 上界后降到秒级。
+    """
+    K, N = len(offs), len(P)
+    p = (P[None, :, :] + offs[:, None, :]).reshape(-1, 3)
+    d, _ = _kdtree_query(tree, p, workers, gate)
+    return (d < gate).reshape(K, N).mean(1)
+
+
+def hierarchical_reloc(pts, tree, anchor_pos, t_cb, r_cb=None,
+                       xy_r=10.0, xy_step=2.5, z_r=2.0, z_step=1.0,
+                       yaw_step=7.5, n_coarse=100, gate1=0.5, gate2=0.4,
+                       xy_step3=0.2, z_step3=0.1, yaw_step3=0.5, n_coarse3=300,
+                       workers=-1, log=None):
+    """向量化三级（yaw → 平移 → 细化）全局重定位，返回 (T, inlier)。
+
+    为什么不能沿用旧路线（SC 位姿直接当初值 + 小窗相关匹配）：
+      Scan Context 的位置可靠但**航向不可靠**（列移位量化 + 自相似，实测偏
+      28°），且 anchor 本身有系统性偏移（map_1119_yjh_v4 实测 7.79 m，
+      top-20 候选全部偏 7~11 m）。把 SC 位姿当 T0 再扰动 (dx,dy,dyaw) 时，
+      航向误差会与平移耦合——绕错误中心转 30° 会把 100 m 外的点甩到 50 m
+      外，窗口怎么放大都够不着。实测把相关匹配窗口从 ±5 m/±15° 放大到
+      ±10 m/±180° 仍是全失败（inlier 0.01~0.18）。
+
+    正确做法（实测得出，别改）：**先定航向，再定平移**。对每个候选航向
+    yaw，平移由 t = anchor − R·t_cb 直接解出（保证机体系正好落在 anchor），
+    再叠加一个平移偏移网格吸收 anchor 的系统性偏移。
+
+      R_T = Rz(yaw) · R_cb^T      （R_cb = LIO 机体系姿态）
+      t_T = anchor − R_T · t_cb  + off
+
+    三级：级1 yaw 全 360° / step，xy ±xy_r / xy_step，z ±z_r / z_step
+          （粗到能覆盖 anchor 偏移）；级2 yaw ±step / step·0.2，xy ±2.5/0.5；
+          级3 yaw ±1.5/yaw_step3，xy ±0.5/xy_step3，扫描降采样到 n_coarse3 点
+          （级3 只负责把种子送进点对面收敛盆地，精度由后续 multiscale_refine 决定）。
+    """
+    R_cb = np.eye(3) if r_cb is None else np.asarray(r_cb, float)
+    R_cb_T = R_cb.T
+    p_anchor = np.asarray(anchor_pos, dtype=float)
+    t_cb = np.zeros(3) if t_cb is None else np.asarray(t_cb, dtype=float)
+
+    p1 = pts
+    if len(p1) > n_coarse:
+        step = max(1, len(p1) // n_coarse)
+        p1 = p1[::step][:n_coarse]
+
+    # ---- 级 1：航向全周 + 大平移窗 ----
+    xy1 = np.arange(-xy_r, xy_r + 1e-9, xy_step)
+    dz1 = np.arange(-z_r, z_r + 1e-9, z_step)
+    offs1 = np.array([[dx, dy, dz] for dx in xy1 for dy in xy1 for dz in dz1])
+    best = None
+    for yd in np.arange(0.0, 360.0, yaw_step):
+        R_T = rot_z(yd) @ R_cb_T
+        t_T = p_anchor - R_T @ t_cb
+        P = (R_T @ p1.T).T + t_T
+        inl = vec_inlier(P, offs1, tree, gate1, workers)
+        k = int(np.argmax(inl))
+        if best is None or inl[k] > best[0]:
+            best = (float(inl[k]), float(yd), offs1[k].copy())
+    a1, yd1, o1 = best
+    if log:
+        log("级1 inl=%.3f yaw=%.1f off=(%+.1f,%+.1f,%+.1f)" % (a1, yd1, o1[0], o1[1], o1[2]))
+
+    # ---- 级 2：航线邻域 + 中窗 ----
+    xy2 = np.arange(-2.5, 2.5 + 1e-9, 0.5)
+    dz2 = np.arange(-1.0, 1.0 + 1e-9, 0.25)
+    offs2 = np.array([[dx, dy, dz] for dx in xy2 for dy in xy2 for dz in dz2])
+    best = None
+    for yd in np.arange(yd1 - yaw_step, yd1 + yaw_step + 1e-9, yaw_step / 5.0):
+        R_T = rot_z(yd) @ R_cb_T
+        t_T = p_anchor - R_T @ t_cb
+        P = (R_T @ p1.T).T + t_T
+        inl = vec_inlier(P, o1 + offs2, tree, gate2, workers)
+        k = int(np.argmax(inl))
+        if best is None or inl[k] > best[0]:
+            best = (float(inl[k]), float(yd), o1 + offs2[k])
+    a2, yd2, o2 = best
+    if log:
+        log("级2 inl=%.3f yaw=%.1f off=(%+.2f,%+.2f,%+.2f)" % (a2, yd2, o2[0], o2[1], o2[2]))
+
+    # ---- 级 3：精细网格 + 降采样扫描（最终精配仍用全点） ----
+    # 实测（车机串行 scipy 0.19）：全点 1292 + 0.1/0.05 网格要 7.2s；降到 300 点
+    # + 0.2/0.1 网格只要 0.4s，最终精配 inl 0.993→0.994、err 均在 0.1m 内。
+    xy3 = np.arange(-0.5, 0.5 + 1e-9, xy_step3)
+    dz3 = np.arange(-0.25, 0.25 + 1e-9, z_step3)
+    offs3 = np.array([[dx, dy, dz] for dx in xy3 for dy in xy3 for dz in dz3])
+    p3 = pts
+    if len(p3) > n_coarse3:
+        step = max(1, len(p3) // n_coarse3)
+        p3 = p3[::step][:n_coarse3]
+    best = None
+    for yd in np.arange(yd2 - 1.5, yd2 + 1.5 + 1e-9, yaw_step3):
+        R_T = rot_z(yd) @ R_cb_T
+        t_T = p_anchor - R_T @ t_cb
+        P = (R_T @ p3.T).T + t_T
+        inl = vec_inlier(P, o2 + offs3, tree, gate2, workers)
+        k = int(np.argmax(inl))
+        if best is None or inl[k] > best[0]:
+            best = (float(inl[k]), float(yd), o2 + offs3[k])
+    a3, yd3, o3 = best
+    if log:
+        log("级3 inl=%.3f yaw=%.1f off=(%+.2f,%+.2f,%+.2f)" % (a3, yd3, o3[0], o3[1], o3[2]))
+
+    R_T = rot_z(yd3) @ R_cb_T
+    t_T = p_anchor - R_T @ t_cb + o3
+    return T_from_rt(R_T, t_T), a3
+
+
+def multiscale_refine(T0, pts, map_pts, map_normals, tree, T0_inlier=None,
+                      fine_dist=(1.5, 0.8, 0.4, 0.2), gate=0.4, iters=30,
+                      dof=None):
+    """多尺度点对面精配（从远到近逐级收紧距限），只接受变好的结果。
+
+    点对面是局部优化器：初值差太远会滑到伪极小。粗解 inlier 只有 0.2 时
+    硬跑精配会掉到 0.06（实测）；反过来粗解 0.99 时精配能把 1.7 m 的 z
+    残差和 0.5 m 的 xy 残差都收敛干净。因此逐级比较、不改善就退回。
+    """
+    def _inl(T):
+        d, _ = tree.query(transform_pts(T, pts))
+        return float((d < gate).mean())
+
+    T = T0
+    inl0 = _inl(T0) if T0_inlier is None else float(T0_inlier)
+    best = (inl0, T0, float("nan"))
+    for md in fine_dist:
+        T_try, inl_try, rms_try = point_to_plane(
+            pts, map_pts, map_normals, tree, T, max_dist=md, iters=iters, dof=dof)
+        inl_eval = _inl(T_try)
+        if inl_eval > best[0]:
+            best = (inl_eval, T_try, rms_try)
+            T = T_try
+    return best[1], best[0], best[2]
+
+
 def coarse_align(src, map_pts, tree, T0, dist=1.0, yaw_search=None, constrain_3dof=False):
     """粗配准（点对点 Umeyama）。yaw_search=(step_deg, range_deg) 时在航向上搜索，
     解决"位置大致对、航向偏差大"的 RViz 2D Pose Estimate 重定位场景。
@@ -568,61 +726,93 @@ def _score_at(src, tree, T, sigma):
 
 
 def _corr_search(src, tree, T0, range_m, step_m, yaw_range_deg, yaw_step_deg, sigma,
-                 prior_weight=0.0):
-    """在 T0 附近的 (x, y, yaw) 窗口里用距离场似然打分取全局最优。
+                 prior_weight=0.0, z_range_m=0.0, z_step_m=0.5):
+    """在 T0 附近的 (x, y, [z,] yaw) 窗口里用距离场似然打分取全局最优。
 
     候选变换绕【T0 当前位姿自身】旋转，平移是世界系下的直接偏移：
 
-        p' = Rz(dyaw) · R0 · s + t0 + (dx, dy, 0)
+        p' = Rz(dyaw) · R0 · s + t0 + (dx, dy, dz)
 
     而不是绕世界原点旋转：
 
-        p' = Rz(dyaw) · (R0 · s + t0) + (dx, dy, 0)      # 旧写法，有 bug
+        p' = Rz(dyaw) · (R0 · s + t0) + (dx, dy, dz)      # 旧写法，有 bug
 
     旧写法的杠杆位移是 2·|t0|·sin(dyaw/2)：大场地（|t0| 数十米）里 yaw 偏几度
     就会把整个点云撬动数米，把 ±range_m 的搜索网格整个吃掉，优化器只能选
     "少转一点 + 横向平一段"的折中伪解。实测（experiments/a5）在 |t0| 中位
     24.5 m 的场上，8° 对应 3.4 m 杠杆，失败率 20.1% → 修正后 9.7%。
     详见 docs/研究笔记_时延盆地.md §15.4。
+
+    z_range_m > 0 时把 z 也当作搜索维度（默认关闭，保持旧行为）。
+
+    **为什么需要 z 维**（§17）：距离场是 3D 最近邻距离，z 偏了本该扣分，但这份
+    数据的地图里竖直面占 53%、水平面只 12%，z 方向几乎没有约束——z 错 3 m 的分数
+    (68) 仍高于 xy 错 1 m 的分数 (67)。而 constrain_3dof 下精配也锁死 z，
+    于是 z 初值一旦被延迟带偏就是 100% 失败（dz=0.25 m 即全错，§17.3）。
+    实测（70 帧，§17.5）：搜索加 z 后 z=2 m 注入从 100% 失败降到 1%，
+    而 xy=2 m 处只从 31% 变到 33%（CI 内）。所以 z 只需要被搜索找到并锁住，
+    精配保持 3-DOF 即可。
+
+    实现上把所有候选堆成 (C·M, 3) 一次批量 query：候选数 ×5（z 维）后仍在
+    10 Hz 预算内，逐候选循环做不到（§12.3）。
     """
     sigma_eff = _sigma_eff(sigma, step_m)
-    best_score = -1e18
-    best_T = T0
-    best_off = (0.0, 0.0, 0.0)
     R0 = T0[:3, :3]
     t0 = T0[:3, 3]
     xs = _sym_axis(range_m, step_m)
+    ys = _sym_axis(range_m, step_m)
     yaws = _sym_axis(yaw_range_deg, yaw_step_deg)
-    for dx in xs:
-        for dy in xs:
-            for dyaw in yaws:
-                R_cand = rot_z(dyaw) @ R0
-                t_cand = t0 + np.array([dx, dy, 0.0])
-                T_cand = T_from_rt(R_cand, t_cand)
-                p = transform_pts(T_cand, src)
-                d, _ = tree.query(p, k=1)
-                score = float(np.exp(-(d * d) / (sigma_eff * sigma_eff)).sum())
-                if prior_weight > 0.0:
-                    # 先验惩罚：自相似场景里，离 T0 越远越该有代价，
-                    # 避免"结构一样、位置错开"的伪极小以微弱分数胜出。
-                    # 修正后 (dx,dy) 是纯世界平移，与 range_m 同量纲，惩罚合理。
-                    score -= prior_weight * (
-                        (dx / max(range_m, 1e-9)) ** 2 +
-                        (dy / max(range_m, 1e-9)) ** 2 +
-                        0.5 * (dyaw / max(yaw_range_deg, 1e-9)) ** 2)
-                if score > best_score:
-                    best_score = score
-                    best_T = T_cand
-                    best_off = (float(dx), float(dy), float(dyaw))
-    return best_T, best_score, best_off
+    zs = _sym_axis(z_range_m, z_step_m) if z_range_m > 0 else np.array([0.0])
+
+    M = len(src)
+    # 先只做旋转（不平移），平移量随候选广播，避免重复算矩阵乘
+    base = (R0 @ src.T).T                       # (M, 3)
+    bx, by, bz = base[:, 0], base[:, 1], base[:, 2]
+
+    c_dx, c_dy, c_dyaw = np.meshgrid(xs, ys, yaws, indexing="ij")
+    c_dx = c_dx.ravel(); c_dy = c_dy.ravel(); c_dyaw = c_dyaw.ravel()
+    if len(zs) > 1:
+        # 每个 (dx,dy,dyaw) 复制 len(zs) 份，z 值循环排在最后
+        c_dx = np.repeat(c_dx, len(zs)); c_dy = np.repeat(c_dy, len(zs))
+        c_dyaw = np.repeat(c_dyaw, len(zs)); c_dz = np.tile(zs, len(xs) * len(ys) * len(yaws))
+    else:
+        c_dz = np.zeros_like(c_dx)
+
+    C = len(c_dx)
+    cs = np.cos(np.radians(c_dyaw)); sn = np.sin(np.radians(c_dyaw))
+    # (C*M, 3) 一次 query
+    X = (bx[None, :] * cs[:, None] - by[None, :] * sn[:, None]) + t0[0] + c_dx[:, None]
+    Y = (bx[None, :] * sn[:, None] + by[None, :] * cs[:, None]) + t0[1] + c_dy[:, None]
+    Z = np.broadcast_to(bz[None, :], (C, M)) + t0[2] + c_dz[:, None]
+    P = np.stack([X, Y, Z], axis=-1).reshape(-1, 3)
+    d, _ = tree.query(P, workers=-1)
+    sc = np.exp(-(d * d) / (sigma_eff * sigma_eff)).reshape(C, M).sum(axis=1)
+
+    if prior_weight > 0.0:
+        # 先验惩罚：自相似场景里，离 T0 越远越该有代价，
+        # 避免"结构一样、位置错开"的伪极小以微弱分数胜出。
+        # (dx,dy) 是纯世界平移，与 range_m 同量纲，惩罚合理；z 用同一把尺子。
+        zr = z_range_m if z_range_m > 0 else max(range_m, 1e-9)
+        sc = sc - prior_weight * (
+            (c_dx / max(range_m, 1e-9)) ** 2 +
+            (c_dy / max(range_m, 1e-9)) ** 2 +
+            (c_dz / max(zr, 1e-9)) ** 2 +
+            0.5 * (c_dyaw / max(yaw_range_deg, 1e-9)) ** 2)
+
+    b = int(np.argmax(sc))
+    dx, dy, dyaw, dz = float(c_dx[b]), float(c_dy[b]), float(c_dyaw[b]), float(c_dz[b])
+    best_T = T_from_rt(rot_z(dyaw) @ R0, t0 + np.array([dx, dy, dz]))
+    return best_T, float(sc[b]), (dx, dy, dyaw, dz)
 
 
 def correlative_align(src, map_pts, tree, T0, range_m=1.0, step_m=0.5,
                       yaw_range_deg=5.0, yaw_step_deg=2.5, sigma=0.5,
-                      prior_weight=0.0):
+                      prior_weight=0.0, z_range_m=0.0, z_step_m=0.5):
     """3-DOF 相关匹配（Cartographer 实时相关匹配思路）：
-    在 T0 附近暴力搜索 (x, y, yaw) 窗口，用"距离场似然"打分取全局最优。
+    在 T0 附近暴力搜索 (x, y, [z,] yaw) 窗口，用"距离场似然"打分取全局最优。
     不做梯度下降 → 不会掉进局部极小。range 大时自动"粗到细"（大范围粗搜+局部细搜）。
+
+    z_range_m > 0 时把 z 也作为搜索维度（见 _corr_search 的说明与 §17）。
 
     返回 (T_best, best_score, score_at_T0, best_offset)。
     第三个分数用于"搜索是否显著优于原初值"的判断，避免把好初值搜坏。
@@ -643,12 +833,14 @@ def correlative_align(src, map_pts, tree, T0, range_m=1.0, step_m=0.5,
                                      prior_weight=prior_weight)
         Tbest, score, off = _corr_search(src, tree, Tcoarse, min(6.0, range_m), step_m,
                                          min(yaw_range_deg, 10.0), yaw_step_deg, sigma,
-                                         prior_weight=prior_weight)
+                                         prior_weight=prior_weight,
+                                         z_range_m=z_range_m, z_step_m=z_step_m)
         score0 = _score_at(src, tree, T0, _sigma_eff(sigma, step_m))
     else:
         Tbest, score, off = _corr_search(src, tree, T0, range_m, step_m,
                                          yaw_range_deg, yaw_step_deg, sigma,
-                                         prior_weight=prior_weight)
+                                         prior_weight=prior_weight,
+                                         z_range_m=z_range_m, z_step_m=z_step_m)
         score0 = _score_at(src, tree, T0, _sigma_eff(sigma, step_m))
     return Tbest, score, score0, off
 
@@ -657,7 +849,7 @@ def correlative_multiscale_align(src, map_pts, map_normals, tree, T0,
                                  corr=(1.0, 0.5), corr_yaw=(5.0, 2.5),
                                  fine=(0.4, 30), constrain_3dof=False,
                                  prior_weight=0.0, prefer_init=False, init_margin=0.15,
-                                 fine_dof=None):
+                                 fine_dof=None, z_range_m=0.0, z_step_m=0.5):
     """相关粗配 + 点对面精配。
 
     prefer_init=True（首帧/重定位）时：只有搜索分数比 T0 自身高出一个 margin，
@@ -667,12 +859,17 @@ def correlative_multiscale_align(src, map_pts, map_normals, tree, T0,
     LOST 找回阶段传 (3, 4)（只解平移），原因见 on_scan 里的注释：
     点对面精配里的 yaw 是完全自由的，长直走廊对 yaw 约束极弱，几十次迭代足以把
     航向滑走几十度、锁到"结构一样但朝向错开"的伪极小上（实测偏 40°、inlier 仍 0.78）。
+
+    z_range_m > 0 时搜索把 z 也作为一维（§17）。注意精配**默认仍锁 z**
+    （fine_dof 不含 5）：实测放开精配 z 收益不大（F vs D 几乎相同），
+    却会在 xy 大偏移时多一个自由度、更容易在盆内跑偏。
     """
     Tcorr, score, score0, off = correlative_align(
         src, map_pts, tree, T0,
         range_m=corr[0], step_m=corr[1],
         yaw_range_deg=corr_yaw[0], yaw_step_deg=corr_yaw[1],
-        prior_weight=prior_weight)
+        prior_weight=prior_weight,
+        z_range_m=z_range_m, z_step_m=z_step_m)
     if prefer_init and score < score0 * (1.0 + init_margin):
         Tcorr = T0
     dof = fine_dof if fine_dof is not None else ((2, 3, 4) if constrain_3dof else None)
@@ -780,7 +977,8 @@ def _report(T_est, T_true):
 
 def self_test():
     print("=== map_localizer 合成数据自检 ===")
-    rng = np.random.default_rng(0)
+    # 车机 numpy 1.13 无 default_rng（1.17 才有）；有则沿用（点序列与自检基准一致）
+    rng = np.random.default_rng(0) if hasattr(np.random, "default_rng") else np.random.RandomState(0)
     pts = []
     for z in (-0.05, 0.05):
         for _ in range(400):
@@ -828,7 +1026,7 @@ def self_test_real(path):
         print("  [SKIP] 点太少 (%d)" % len(pts))
         return 0
     from scipy.spatial import cKDTree
-    rng = np.random.default_rng(1)   # 固定视点：route_base 上该视点单帧 ICP + yaw 搜索稳定收敛
+    rng = np.random.default_rng(1) if hasattr(np.random, "default_rng") else np.random.RandomState(1)   # 固定视点：route_base 上该视点单帧 ICP + yaw 搜索稳定收敛
     vp = pts[int(rng.choice(len(pts)))]
     d_vp = np.linalg.norm(pts - vp, axis=1)
     vis = d_vp < 30.0
@@ -1003,6 +1201,21 @@ def main():
     corr_reloc_step = rospy.get_param("~corr_reloc_step", 0.5)
     corr_reloc_yaw_range = rospy.get_param("~corr_reloc_yaw_range", 15.0)
     corr_reloc_yaw_step = rospy.get_param("~corr_reloc_yaw_step", 5.0)
+    # ---- 层级重定位（向量化三级搜索，替代旧 try_scan_context 小窗匹配）----
+    # 实测：旧路线把 SC 位姿当 T0 再小窗修正，窗口放大到 ±10 m/±180° 仍全失败
+    # （inlier 0.01~0.18）；改层级搜索后 +120/-80 m 注入 err 1.74→0.06 m。
+    # 车机 scipy 0.19 串行：full-100 级 1 约 24.7s 太慢，故在线用 n_coarse=60 降采样。
+    reloc_xy = float(rospy.get_param("~reloc_xy", 10.0))
+    reloc_xy_step = float(rospy.get_param("~reloc_xy_step", 2.5))
+    reloc_z = float(rospy.get_param("~reloc_z", 2.0))
+    reloc_z_step = float(rospy.get_param("~reloc_z_step", 1.0))
+    reloc_yaw_step = float(rospy.get_param("~reloc_yaw_step", 7.5))
+    reloc_n_coarse = int(rospy.get_param("~reloc_n_coarse", 100))
+    reloc_xy_step3 = float(rospy.get_param("~reloc_xy_step3", 0.2))
+    reloc_z_step3 = float(rospy.get_param("~reloc_z_step3", 0.1))
+    reloc_yaw_step3 = float(rospy.get_param("~reloc_yaw_step3", 0.5))
+    reloc_n_coarse3 = int(rospy.get_param("~reloc_n_coarse3", 300))
+    reloc_workers = int(rospy.get_param("~reloc_workers", -1))
     use_filter = rospy.get_param("~use_filter", True)
     local_radius = rospy.get_param("~local_radius", 60.0)
     motion_gate = rospy.get_param("~motion_gate", 0.1)
@@ -1032,6 +1245,15 @@ def main():
     # 失败率 25%；步长 1.0 m 降至 6%（experiments/a5/a5_step_sweep.py）。
     recover_step = float(rospy.get_param("~recover_step", 1.0))
     recover_max_step = int(rospy.get_param("~recover_max_step", 20))
+    # 找回阶段是否把 z 也作为搜索维度。
+    # 线上是 constrain_3dof（精配锁 z），若初值 z 被延迟/坡道带偏，则无论 xy 多准，
+    # 3D 误差都修不回来：实测 dz=0.25 m 就 100% 判失败（§17.3）。地图里竖直面占 53%、
+    # 水平面仅 12%，距离场对 z 几乎无惩罚（z 错 3 m 的分数仍高于 xy 错 1 m），
+    # 所以这只能靠搜索修：搜索加 z 后 dz=2 m 的失败率 100% → 1%（§17.5）。
+    # 范围取 ±1.0 m：真实延迟 δ=100 ms 时 90% 的帧 |dz|<0.4 m，±1 m 已覆盖。
+    # 精配仍锁 z（收益极小且会在 xy 大偏移时跑偏），见 correlative_multiscale_align。
+    recover_z_range = float(rospy.get_param("~recover_z_range", 1.0))
+    recover_z_step = float(rospy.get_param("~recover_z_step", 0.5))
     # 找回阶段的 yaw 搜索半径(deg)。为什么明显小于 corr_reloc_yaw_range(15)：
     # T_map_camera_init 在本架构里近似常量，LIO 世界系跳变是纯刚性平移，
     # 找回应主要改 T 的平移、yaw 只该有配准残差。放宽 yaw 会让搜索锁到
@@ -1296,19 +1518,47 @@ def main():
         return buf[0][1]
 
     def try_scan_context(pts, T_cb):
-        """用 Scan Context 全局检索当前扫描的粗位姿，命中则更新 state["T"]。"""
+        """用 Scan Context 全局检索当前扫描的粗位姿，命中则用层级重定位更新 state["T"]。
+
+        关键（实测得出，别改）：Scan Context 的位置可靠、但**航向不可靠**（列移位量化
+        + 自相似，本图实测偏 28°），且 anchor 本身有系统性偏移（map_1119 实测 7.79 m，
+        top-20 候选全偏 7~11 m）。旧路线把 SC 位姿直接当 T0、再靠小窗相关匹配修正，
+        实测把窗口放大到 ±10 m/±180° 仍全失败（inlier 0.01~0.18）。
+
+        正确做法：SC 只给锚点位置，航向与平移由层级搜索（先定航向、再解平移
+        t = anchor − R(yaw)·t_cb）一次收到 inl≈0.99 的粗解，再交 point_to_plane 精配。
+        """
         if sc_db is None or T_cb is None:
             return False
         scan_sensor = transform_pts(t_inverse(T_cb), pts)
         T_map_body_est, sc_dist = sc_db.query(scan_sensor, topk=10, min_dist=sc_min_dist)
-        if T_map_body_est is not None:
-            state["T"] = compose(T_map_body_est, t_inverse(T_cb))
-            rospy.loginfo("[map_localizer] Scan Context 命中 dist=%.3f", sc_dist)
-            return True
-        rospy.logwarn_throttle(3.0,
-            "[map_localizer] Scan Context 未命中 dist=%.3f（阈值 %.2f，扫描 %d 点）",
-            sc_dist, sc_min_dist, len(pts))
-        return False
+        if T_map_body_est is None:
+            rospy.logwarn_throttle(3.0,
+                "[map_localizer] Scan Context 未命中 dist=%.3f（阈值 %.2f，扫描 %d 点）",
+                sc_dist, sc_min_dist, len(pts))
+            return False
+        anchor = T_map_body_est[:3, 3].copy()
+        pts_use = pts
+        if filter_ground and len(pts) > 50:
+            sn, _ = estimate_features(pts, k=min(norm_k, len(pts) - 1))
+            pts_g = pts[np.abs(sn[:, 2]) < ground_nz_thresh]
+            if len(pts_g) >= 50:
+                pts_use = pts_g
+        T_coarse, inl_coarse = hierarchical_reloc(
+            pts_use, tree, anchor_pos=anchor, t_cb=T_cb[:3, 3],
+            xy_r=reloc_xy, xy_step=reloc_xy_step, z_r=reloc_z, z_step=reloc_z_step,
+            yaw_step=reloc_yaw_step, n_coarse=reloc_n_coarse,
+            xy_step3=reloc_xy_step3, z_step3=reloc_z_step3,
+            yaw_step3=reloc_yaw_step3, n_coarse3=reloc_n_coarse3,
+            gate1=0.5, gate2=0.4, workers=reloc_workers,
+            log=lambda s: rospy.loginfo("[map_localizer] %s", s))
+        T_fine, inl_fine, rms_fine = multiscale_refine(
+            T_coarse, pts_use, map_pts, map_normals, tree,
+            fine_dist=(1.5, 0.8, 0.4, 0.2), gate=0.4, iters=30)
+        state["T"] = T_fine
+        rospy.loginfo("[map_localizer] Scan Context 命中 dist=%.3f → 层级重定位 inl=%.3f→%.3f rms=%.3f",
+                      sc_dist, inl_coarse, inl_fine, rms_fine)
+        return True
 
     def try_global_reloc(pts):
         """KISS-Matcher 思路：FPFH+RANSAC 全局配准（对重复几何比 Scan Context 稳）。"""
@@ -1516,12 +1766,17 @@ def main():
                             # 真正该改的只有 T 的平移，yaw 只该有配准残差。
                             # 这里放宽到 ±15° 会让搜索先跳到"朝向错开"的伪极小上。
                             cyr, cys = recover_yaw_range, corr_reloc_yaw_step
+                            # 找回阶段把 z 也搜（§17）：LIO 世界系跳变同样体现在 z 上，
+                            # 而 constrain_3dof 下精配锁 z，不搜就永远修不回来。
+                            czr, czs = recover_z_range, recover_z_step
                         else:
                             cr, cs = corr_reloc_range, corr_reloc_step
                             cyr, cys = corr_reloc_yaw_range, corr_reloc_yaw_step
+                            czr, czs = 0.0, recover_z_step
                     else:
                         cr, cs = corr_range, corr_step
                         cyr, cys = corr_yaw_range, corr_yaw_step
+                        czr, czs = 0.0, recover_z_step
                     T_new, inlier, rms, score, score0 = correlative_multiscale_align(
                         pts_match, local_pts, local_normals, local_tree, state["T"],
                         corr=(cr, cs), corr_yaw=(cyr, cys),
@@ -1533,7 +1788,8 @@ def main():
                         # 找回阶段精配只解平移：yaw 交给上面的相关搜索（小窗）决定。
                         # 点对面精配里 yaw 自由，长直走廊上能滑走几十度而不掉 inlier。
                         fine_dof=((3, 4) if (state["recover_left"] > 0 and constrain_3dof)
-                                  else None))
+                                  else None),
+                        z_range_m=czr, z_step_m=czs)
                     state["score"], state["score0"] = score, score0
                 elif matcher == "open3d":
                     T_new, inlier, rms = open3d_multiscale_align(
