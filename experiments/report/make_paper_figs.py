@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """生成方法篇（DRAFT_v5）的 5 张图，全部从 JSON 读数，不手抄。
 
-  fig1_recovery   恢复曲线：纯 ICP vs 本方法（58 干净帧，A3）
+  fig1_recovery   恢复曲线：纯 ICP vs 本方法（69 干净帧，A3 新度量）
   fig2_basin      盆地分布 ECDF（along/lat，A4 574 帧）
   fig3_speed      失败率 vs 速度（A5 消融 full 配置，100 样本）
   fig4_accept     验收：rms / inlier 的成功-失败分布 + ROC（A2 1152 样本）
@@ -35,7 +35,7 @@ def _save(fig, name):
 
 # ---------------------------------------------------------------- 1. recovery
 def fig_recovery():
-    d = json.load(open("experiments/a3/a3_final.json"))["rows"]
+    d = json.load(open("experiments/a3/a3_final_newmetric.json"))["rows"]
     clean = [r for r in d if r["base"] < 0.12]
     offs = ["0.0", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0"]
     x = np.array([float(o) for o in offs])
@@ -52,7 +52,7 @@ def fig_recovery():
     ax.set_ylim(-3, 105)
     ax.set_xlim(-0.05, 3.05)
     ax.legend(frameon=False, loc="center right")
-    ax.set_title("Recovery from out-of-basin offset\n(58 clean frames, no delay)", fontsize=8.5)
+    ax.set_title("Recovery from out-of-basin offset\n(69 clean frames, no delay)", fontsize=8.5)
     _save(fig, "fig1_recovery.png")
 
 

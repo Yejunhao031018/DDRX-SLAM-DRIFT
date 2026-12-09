@@ -1,33 +1,46 @@
-# Recovering LiDAR Map Localization from Latency-Induced Pose Offsets
+# Recovering LiDAR Map Localization from Out-of-Basin Pose Priors
 
 **Target:** IEEE Robotics and Automation Letters (RA-L) — conference target IROS 2027
-**Draft v5** — 2026-12-09. Method-oriented rewrite of v4 (which was diagnostic). Numbers from `a3_final.json`, `a2_roc.json`, `a5_ablation.json`, `a5_z_*.json`.
+**Draft v6** — 2026-12-09. Method-oriented rewrite. The v5 latency framing was
+falsified by our own A1 measurements (§I): latency does not reach the prior in
+the deployed architecture, and a causal constant-velocity extrapolation removes
+the translational channel anyway. The motivation is therefore recast onto the
+**prior itself** — a missing or grossly wrong initial pose, whose *attitude*
+component is what breaks registration. Numbers from `a3_final_newmetric.json`,
+`a1_extrap.json`, `a1_yaw.json`, `a1_yawstep.json`, `a1_coarse.json`,
+`a2_roc.json`, `a5_ablation.json`, `a5_z_*.json`.
 
 ---
 
 ## Abstract
 
-A LiDAR map-localization pipeline inevitably starts registration from a pose that is stale by the pipeline latency. At speed, that staleness is a displacement: 10 m/s at 100 ms is already 1 m, and 30 m/s at 100 ms is 3 m. We show that this displacement is not a small perturbation of a correct guess but an exit from the **convergence basin** of the registration: on our map the basin has a median radius near 1 m, and once the initial guess falls outside it, single-start point-to-plane ICP does not merely slow down — it converges to a confident wrong minimum, with a failure rate rising from 16% at 0.5 m to 100% at 3.0 m. We therefore recast latency robustness as a **registration-recovery** problem and solve it in three parts. (1) A **batched distance-field search** evaluates all translation–yaw seeds of a coarse grid in one vectorised nearest-neighbour query, selecting a seed inside the basin without gradient descent; a single **point-to-plane refinement** then recovers metric accuracy. On 58 clean frames this cuts the large-offset failure rate from 41–100% (pure ICP) to **5–10%** over 0.5–3.0 m, at **61 ms/frame** (14.9 ms search + 46.5 ms refine), within a 10 Hz budget and independent of offset size. (2) A **two-signal acceptance test** — point-to-plane inlier ratio and root-mean-square residual — turns silent mis-registration into a detectable rejection: at `inlier ≥ 0.90` and `rms ≤ 0.12` the system accepts 82% of registrations with a 1.0% false-accept rate, and the residual alone catches 101 of 110 "confidently wrong" poses. (3) We report the two boundaries that make the method honest: it is a **speed-bounded** method (0% failure below 4 m/s, ~30% above 4 m/s where along-track geometry becomes ambiguous), and its vertical axis is decided by a **map-frame convention**, not by the search — a mis-specified height prior, not a search failure, was responsible for the worst failures, and a refined vertical mode removes most of them (22% → 9%). We release code and the diagnostic datasets.
+LiDAR map localization registers each scan to a prior map from an initial pose that is assumed to be inside the registration's **convergence basin** — a few decimetres to a metre in translation and, we measure, under one degree in yaw. In practice that assumption fails for reasons that have nothing to do with the clock: a manually or externally supplied `initialpose` can be metres (or hundreds of metres) off, a localization reset after tracking loss hands over a frozen pose that has since drifted, and *attitude* errors as small as 1° already exit the basin even when the translation is perfect. We first show that this is not a latency problem and cannot be reduced to one. On our platform the deployed output `T_map_cinit · T_cb` carries no pipeline delay into the prior, our recordings are timestamp-synchronised to 1.4 ms, and a causal constant-velocity extrapolation that sees only the past collapses a 100 ms translational staleness from a median 0.54 m to 0.011 m — but leaves the attitude channel at a 90th-percentile residual of 0.82° and a 99th of 2.7°, which is precisely at and beyond the basin edge. We therefore recast robustness as a **registration-recovery** problem: given a prior that may be far outside the basin, recover the pose online. (1) A **batched distance-field search** scores every translation–yaw seed of a coarse grid in one vectorised nearest-neighbour query — no gradient descent, so no wrong minimum — and a **single** point-to-plane refinement then restores metric accuracy. On 69 clean frames this holds the large-offset failure rate at 4–12% over 0.5–3.0 m, against 16–100% for single-start ICP, at ~64 ms/frame (14.5 ms search + 49.2 ms refine), flat in offset. (2) We identify the **yaw search step** as the binding constraint on attitude recovery and give the rule that fixes it: the step must be at most half the refinement's yaw basin. Coarsening it to 2.5° on the deployed window costs a factor of three in failure rate (12% → 40%); halving it to 1.25° recovers the loss at no measurable cost. (3) A **two-signal acceptance test** — inlier ratio and refinement RMS — turns silent mis-registration into a detectable rejection: at `inlier ≥ 0.90` and `rms ≤ 0.12` the system accepts 82% of registrations with 1.0% false accepts, and the residual alone catches 101 of 110 "confidently wrong" poses. We also report the two boundaries that keep the claim honest: the method is **speed-bounded** (0% failure below 4 m/s, ~30% above, where along-track geometry is ambiguous), and its vertical axis is set by a **map-frame convention** rather than by the search (a refined height mode, 22% → 9%). Code and the diagnostic datasets are released.
 
 ---
 
 ## I. Introduction
 
-A spinning LiDAR takes 100 ms per revolution. Between the instant a point is captured and the instant a pose is published, the point has aged: at 20 m/s the vehicle has moved 2 m, and if it is turning at 0.5 rad/s its attitude has changed by 3°. Map localization begins by registering the latest scan to a prior map from a pose assumed to be current. When that assumption is violated by more than the registration can absorb, point-to-plane ICP does not converge slowly — it locks onto a **wrong local minimum** and reports a confident, incorrect pose, which is worse than an obvious failure because downstream fusion has no reason to distrust it.
+A LiDAR map-localization system registers the latest scan to a prior map, starting from an initial pose. That starting pose is almost never exactly right, and the registration backend tolerates it only within a finite **convergence basin**. Outside that basin, point-to-plane ICP does not merely slow down: it locks onto a **wrong local minimum** and returns a confident, incorrect pose — worse than an obvious failure, because downstream fusion has no reason to distrust it.
 
-Two lines of work address this. One makes latency *compensation* better: motion prediction, IMU-aided deskewing, continuous-time trajectory estimation, buffering that replays a cloud at a corrected timestamp. The other studies the *observability* of the delay, showing that under constant-velocity straight-line motion the delay is not identifiable from motion alone [arXiv:2607.03699]. Neither answers the question a system integrator actually faces: **when the initial guess is stale by a physical displacement, how do we still recover the correct pose, cheaply enough to run online?**
+The usual story is that latency puts the prior outside the basin: the scan is 100 ms old, at 30 m/s the vehicle has moved 3 m, and registration fails. **We tested that story and it does not hold on our system.** Three measurements, reported here rather than buried, defeat it. (i) *Architecture.* The deployed pipeline emits `T_map_cinit · T_cb`, where `T_cb` comes from the LIO estimator on its own continuous time base and already compensates its motion; a pipeline delay therefore does not enter the prior as a displacement of `v·δ` at all. (ii) *Data.* Our recordings carry `cloud_registered` and `aft_mapped_to_init` timestamps a median 1.4 ms apart (p99 4.0 ms); a genuine "100 ms delay" is not present to test on. (iii) *Compensation.* Injecting a true delay and predicting the prior forward with a **causal** constant-velocity model — using only past poses — removes the translational channel almost completely: at δ = 100 ms the median xy error drops from 0.539 m to 0.011 m, and even at 12–40 m/s from 1.62 m to 0.042 m. Any paper that motivates itself with "delay ⇒ 3 m ⇒ failure" is, on hardware like ours, motivating itself with a number that a five-line predictor already erases.
 
-**This paper** treats latency as a *registration-recovery* problem. Our starting observation is that a delay manifests as a rigid offset of the initial guess, `d ≈ v·δ` in translation and `ω·δ` in attitude, and that the registration backend has a finite **convergence basin** around the true pose. As long as `d` stays inside that basin, delay is a negligible nuisance; once it exits, the backend fails catastrophically and silently. We measured the basin directly — offsetting the initial guess by a known amount with no delay involved, and recording whether ICP returns to nominal accuracy — and found that it is a distribution, not a constant: median near 1 m, with a lower tail below 0.5 m at specific places. A return to "estimate the delay and feed it forward" is not available, because the delay is unobservable under the very motion where it matters most; and even a perfect delay estimate would leave the attitude channel, which we do not attempt to compensate here. What remains is the geometric problem: *recover the pose from an out-of-basin start*.
+What the predictor does **not** erase is the **attitude** channel. Constant-velocity extrapolation assumes a constant turn rate, and the turn-rate derivative is not observable from the poses the predictor is allowed to see. At δ = 100 ms the yaw residual after extrapolation is 0.19° median, **0.82° at p90 and 2.68° at p99**; we measure the yaw basin of a single point-to-plane refinement at **0.86°** (50% failure, with translation exactly correct). So even perfect translational prediction leaves a large fraction of frames at or beyond the edge, and the tail well outside it. Translation you can predict; attitude you cannot; and attitude is where a degree is enough to fail.
+
+The triggers that actually occur are not clocks at all. A manually or externally supplied `initialpose` is the obvious one — on our recorded sessions it was wrong by 0.09, 5.8, 12, and in three cases 267 / 372 / 420 m, with the start heading 178° off. A reset after tracking loss is another: the frozen pose keeps drifting with velocity, so the prior handed back is stale by `v · t_freeze` and, if the vehicle turned while lost, by an arbitrary yaw. These are **prior** failures — missing, grossly wrong, or attitude-wrong — and they are the regime this paper addresses.
+
+**This paper** treats them as a *registration-recovery* problem. We measure the basin directly — offsetting the prior by a known amount with no timing involved, and recording whether the backend returns to nominal accuracy — and find that it is a distribution, not a constant (median near 1 m, lower tail below 0.5 m), so it cannot be tabulated offline: the basin at a place on one pass does not predict the basin there on the next (ICC −0.22 along, −0.50 lateral). It can, however, be *sensed in frame* by the registration itself. We exploit exactly that: search a coarse grid of initial poses with a gradient-free distance-field score, pick the best seed, and refine once. The cost is one vectorised nearest-neighbour query over all seeds plus one refinement, which fits a 10 Hz budget.
 
 **Contributions.**
 
-1. **A diagnosis that changes the objective.** We show, with a controlled initial-guess offset and no model in the loop, that latency beyond ~1 m is a basin-exit event, and that single-start ICP's failure rate goes from 16% at 0.5 m to 100% at 3.0 m. This reframes the task from "estimate the delay" (unobservable) to "recover from the displacement" (solvable).
+1. **A falsified motivation and its replacement.** We show with our own measurements that latency neither reaches the prior in the deployed architecture nor survives causal prediction in translation, and that the irreducible failure is the **attitude** channel, which exceeds a measured 0.86° basin at its 90th percentile. This reframes the task from "estimate the delay" (unobservable, and already compensated) to "recover from an out-of-basin prior" (solvable).
 
-2. **A batched distance-field seed search + single refinement.** Instead of K independent ICP runs (compute-infeasible) or an offline basin field (whose premise we falsify — §III), we score all seeds of a coarse translation–yaw grid in **one vectorised nearest-neighbour query**, then run a single point-to-plane refinement. This drops the large-offset failure rate to 5–10% over 0.5–3.0 m at 61 ms/frame.
+2. **A batched distance-field seed search + single refinement.** Instead of K independent ICP runs (compute-infeasible) or an offline basin field (whose premise we falsify, §III), we score all seeds of a coarse translation–yaw grid in **one** vectorised nearest-neighbour query, then run a single point-to-plane refinement. This holds the large-offset failure rate at 4–12% over 0.5–3.0 m at ~64 ms/frame.
 
-3. **An acceptance test that makes failure detectable.** A pose is accepted only when both the inlier ratio and the RMS residual pass; at `inlier ≥ 0.90, rms ≤ 0.12` the accepted set has a 1.0% false-accept rate. This converts "confidently wrong" into "reject and retry", the necessary condition for a safety-relevant system.
+3. **The yaw-step rule for attitude recovery.** We identify the yaw search step, not the search range, as the binding constraint, and give the operating rule "step ≤ ½ the refinement yaw basin". On a dense 2738-frame sweep, halving the deployed 2.5° step to 1.25° drops attitude-induced failure from 40% to 12% at no measurable time cost; refining further gains nothing. This is the difference between claiming attitude robustness and measuring it.
 
-4. **Honest boundaries, reported as results.** The method is speed-bounded (measured), its vertical axis is a map-convention issue rather than a search issue (measured and fixed), and the height mode is a configuration choice with a large, quantified effect.
+4. **An acceptance test that makes failure detectable.** A pose is accepted only when both the inlier ratio and the RMS residual pass; at `inlier ≥ 0.90, rms ≤ 0.12` the accepted set has a 1.0% false-accept rate. This converts "confidently wrong" into "reject and retry", the necessary condition for a safety-relevant system.
+
+5. **Honest boundaries, reported as results.** The method is speed-bounded (measured), its vertical axis is a map-convention issue rather than a search issue (measured and fixed), and the height mode is a configuration choice with a large, quantified effect.
 
 The remainder is organised as a pipeline: §II setup and protocol; §III why the basin cannot be tabulated offline but the problem is still tractable; §IV the recovery method; §V the acceptance test; §VI the vertical-axis finding; §VII ablation, timing and limits; §VIII relation to prior work; §IX limitations; §X conclusion.
 
@@ -37,15 +50,51 @@ The remainder is organised as a pipeline: §II setup and protocol; §III why the
 
 **Platform.** Livox MID-360 (non-repetitive scan, 10 Hz) with onboard IMU, on a vehicle driven on a closed circuit. We localize against a prior map built by FAST-LIVO2; `/cloud_registered` is already in the world frame (verified against the prior map at 0.09 m median nearest-neighbour), and `/aft_mapped_to_init` supplies the LIO pose. The prior map `loc_robust_1123_222906` has 1.67 M points at 0.25 m voxels; its stored normal fields are identically zero, so normals are recomputed by PCA (k = 12) and cached. Registration is single-stage point-to-plane ICP with correspondence gate `max_dist = 0.4` m and 30 iterations — the backend we optimize and evaluate against throughout.
 
-**Primary dataset.** `loc_robust.bag`, 304 s, 2763 frames, speed p50 5.3 m/s, p90 6.8, p99 28.5, max 29.1 m/s. Baseline (zero-offset) error p50 0.056 m at the deployed 0.25 m map. We report on the 58-frame clean subset (`base < 0.12` m) and show the full 78 frames where relevant.
+**Primary dataset.** `loc_robust.bag`, 304 s, 2763 frames, speed p50 5.3 m/s, p90 6.8, p99 28.5, max 29.1 m/s. Baseline (zero-offset) error p50 0.020 m at the deployed 0.25 m map, measured in the body frame (§II-C). We report on the 69-frame clean subset (`base < 0.12` m) and show the full 78 frames where relevant.
 
 **One protocol everywhere — relative failure.** A frame fails if the offset moves the error more than 0.10 m above that frame's *own* zero-offset error:
 $$\text{fail} := e(d) - e(0) > 0.10\ \text{m}, \qquad \text{base} := e(0) < 0.12\ \text{m}.$$
 The relative criterion is essential: an absolute threshold couples the failure event to the baseline noise, which differs severalfold across sessions and maps, and produces spurious "site effects". Where a large absolute displacement is the quantity of interest (the closed-loop replay of §VI), we state so explicitly and use an absolute criterion.
 
+**Error is measured in the body frame.** We define the registration error as the rigid displacement of the scan *in its own frame*,
+$$\Delta T = T_{\text{est}}^{-1} T_{\text{true}}, \qquad e := \lVert \Delta T_{t} \rVert,$$
+not as $T_{\text{est}} T_{\text{true}}^{-1}$. The two agree for translation but not for rotation: the translation block of $T_{\text{est}} T_{\text{true}}^{-1}$ contains a lever term $(I - R_a R_b^{\top})\, t_b$ that grows linearly with the distance of the pose from the map origin. On our 340 m circuit a 0.05° attitude residual becomes a 0.3 m phantom translation. Measuring in the body frame removes this artefact; it reclassifies 11 of 78 frames from "unclean baseline" to clean (58 → 69), and we use the corrected 69 throughout.
+
 **Two perturbation protocols.**
 - *Offset injection* (for the recovery experiments): displace the initial-guess translation by a fixed along-track/lateral magnitude `d ∈ [0.5, 3.0]` m and a yaw offset, with **no delay in the pipeline**, then run the normal registration and measure the recovered error. This isolates the geometric problem from timing and from speed, and is the controlled instrument we rely on for accuracy claims.
-- *Delay injection* (for the latency framing): initialise at the ground-truth pose at `t_k + δ`, separating translation (T), rotation (R) and both (F), to show that the physical origin of the offset is latency and how it splits into two channels.
+- *Delay injection* (for the falsification, §II-B): initialise at the ground-truth pose at `t_k + δ`, separating translation (T), rotation (R) and both (F), to show the physical origin of the offset and how it splits into two channels — and, with a causal predictor, how much of each channel survives.
+
+### A. The prior does not carry pipeline latency
+
+Three facts, each measured, establish that latency is not what breaks the prior.
+(i) *Architecture.* The deployed pipeline publishes `T_map_cinit · T_cb`: `T_cb` is the LIO estimate on its own continuous time base, already motion-compensated, so a pipeline delay does not enter the prior as `v·δ`.
+(ii) *Data.* `cloud_registered` and `aft_mapped_to_init` carry timestamps a median 1.4 ms apart (p90 2.7, p99 4.0, max 84.8 ms over 2769 frames); the recording has no 100 ms delay to test on.
+(iii) *Magnitude.* The measured end-to-end lag is ≈ −7 ms — the prior is, if anything, slightly ahead.
+
+We therefore quantify the two channels by *injection* and ask how much a causal predictor recovers.
+
+### B. Causal prediction erases translation but not attitude
+
+We inject a delay `δ` and reconstruct the prior two ways: *stale* (the pose at `t_k` used at `t_k + δ`) and *causal CV* (all available poses up to `t_k`, backward-difference velocity, constant-velocity extrapolation). We never use the forward difference at `t_k`, which would peek at the answer. Over 24 496 samples:
+
+| δ | stale xy p50 / p90 | causal-CV xy p50 / p90 | stale yaw p90 / p99 | causal-CV yaw p90 / p99 |
+|---|---|---|---|---|
+| 100 ms | 0.539 / 1.414 m | **0.011 / 0.043 m** | 1.49° / 3.04° | **0.82° / 2.68°** |
+| 200 ms | 1.077 / 2.824 m | **0.024 / 0.099 m** | 2.81° / 5.80° | **1.49° / 4.62°** |
+
+Translation is, for practical purposes, solved by a predictor: even in the 12–40 m/s band where the stale offset is 1.62 m median, the CV residual is 0.042 m. Attitude is not: the predictor assumes a constant turn rate, and its derivative is unobservable from the poses the predictor may see, so the yaw residual keeps a heavy tail (p99 2.68° at 100 ms). Delay is thus **not** the story; the attitude of the prior is.
+
+### C. The attitude channel is the one that breaks registration
+
+We measure the yaw basin of a single point-to-plane refinement directly, holding translation exactly at ground truth and injecting only yaw, on 87 clean frames:
+
+| injected yaw | 0.25° | 0.5° | 0.75° | 1.0° |
+|---|---|---|---|---|
+| pure ICP fail | 8% | 21% | 43% | 60% |
+
+The 50%-failure knee is **0.86°** (0.67° with a concurrent 0.5 m translation). Compare §II-B: the causal-CV yaw residual already has a 90th percentile of 0.82° and a 99th of 2.68° at 100 ms. So even ideal translational prediction leaves a substantial fraction of frames at the basin edge and a tail far outside it. Attitude, not translation, is where a small prior error becomes a registration failure.
+
+**Gross prior errors are the direct trigger.** The failures we actually saw come from the prior, not the clock. On our recorded sessions `/initialpose` was off by 0.09, 5.84, 11.99, and in three cases 266.6 / 372.2 / 419.5 m — the last with a start heading 178° from truth (the message declares `frame_id: map` but carries another session's world frame). A tracking-loss reset produces the same class of error, with the frozen pose drifting by `v · t_freeze` and, if the vehicle turned while lost, by an arbitrary yaw. Injecting these magnitudes on 87 clean frames, with **pure translation** (yaw = 0) along the heading, pure ICP fails 2 / 21 / 91 / 100 / 100% at d = 0.5 / 1 / 2 / 4 / 8 m; adding just **5° of yaw at d = 0.5 m** takes it to 99% (median error 1.19 m). The two channels differ by an order of magnitude in what they cost the backend, and attitude is the expensive one.
 
 **Reproducibility.** Fixed random seeds throughout; every failure rate is reported with a **frame-clustered bootstrap 95% CI** (samples on one frame are not independent, so sample-level CIs understate variance). Code, the exact subset and the JSON result files accompany the paper.
 
@@ -53,11 +102,11 @@ The relative criterion is essential: an absolute threshold couples the failure e
 
 ## III. Why the Problem is Geometric, and Why the Basin Cannot Be Tabulated
 
-**The offset is a basin exit.** Offsetting the initial guess by `d` and recording recovery (relative failure, §II) on the **58 clean frames** gives, for the pure-ICP baseline,
+**The offset is a basin exit.** Offsetting the initial guess by `d` and recording recovery (relative failure, §II) on the **69 clean frames** (body-frame error, §II-C) gives, for the pure-ICP baseline,
 
 | offset `d` (m) | 0.5 | 1.0 | 1.5 | 2.0 | 2.5 | 3.0 |
 |---|---|---|---|---|---|---|
-| pure ICP fail | 16% | 41% | 76% | 86% | 98% | 100% |
+| pure ICP fail | 16% | 43% | 72% | 91% | 99% | 100% |
 
 The transition is sharp around 1 m: inside, ICP absorbs the offset; outside, it lands in a wrong minimum. This is the whole problem, and it is why "slow down" or "predict better" is only a partial answer — the failure is a threshold, not a gradual degradation.
 
@@ -86,22 +135,32 @@ The median (~1 m) matches the transition above, but the lower tail is four times
 
 **A two-stage grid.** We use a coarse pass (`±3` m, `h = 1.0`, yaw `±6°/3°`) followed by a fine pass (`±1` m, `h = 0.25`, yaw `±3°/1.5°`) and then refinement. The coarse pass is what recovers out-of-basin starts; the fine pass removes the coarse grid residual before refinement.
 
-**Result (58 clean frames, relative criterion).**
+**Result (69 clean frames, body-frame error, relative criterion).**
 
 | offset `d` (m) | 0.5 | 1.0 | 1.5 | 2.0 | 2.5 | 3.0 |
 |---|---|---|---|---|---|---|
-| pure ICP fail | 16% | 41% | 76% | 86% | 98% | 100% |
-| **this method fail** | **5%** | **5%** | **7%** | **5%** | **7%** | **10%** |
+| pure ICP fail | 16% | 43% | 72% | 91% | 99% | 100% |
+| **this method fail** | **6%** | **9%** | **10%** | **4%** | **9%** | **12%** |
 
-The failure rate is flat in the offset — the method does not degrade as the displacement grows, which is the desired property: it converts a threshold failure into a bounded residual. Recovered-error median stays at 0.042–0.047 m across the whole range, against a 0.046 m baseline — i.e. recovery is complete, not merely bounded. On the full 78 frames (including 20 frames whose baseline is itself wrong, `base ≥ 0.12` m) the method's failure rate is 25% at 3.0 m against pure ICP's 90% (i.e. it recovers 75% of these already-drifted frames where pure ICP recovers 10%) — evidence that the search also helps when LIO itself has drifted, though the relative criterion is not meaningful there and we do not headline it.
+The failure rate is flat in the offset — the method does not degrade as the displacement grows, which is the desired property: it converts a threshold failure into a bounded residual. Recovered-error median stays at 0.018–0.020 m across the whole range, against a 0.018 m baseline — i.e. recovery is complete, not merely bounded. Every interval overlaps its neighbours, so we claim flatness, not a trend. The 78-frame run also includes 9 frames whose baseline is itself wrong (`base ≥ 0.12` m, i.e. LIO has drifted): on those the method's failure rate is 67 / 44 / 56 / 33% at 1.5 / 2.0 / 2.5 / 3.0 m against pure ICP's 56 / 67 / 67 / 78%. It helps from 2.0 m on and not below, so we report it as a partial effect on drifted frames rather than a headline win.
 
-> **What the method does not do at 0.5 m.** At 0.5 m the offset is already inside the ICP basin (16% failure), so the search adds little (5%); its wider yaw freedom can even be a small net cost. The value of the method is in the **>1 m** regime, and we report it as such rather than claiming uniform improvement.
+> **What the method does not do at 0.5 m.** At 0.5 m the offset is already inside the ICP basin (16% failure), so the search adds little (6% versus 16%); the value of the method is in the **>1 m** regime, and we report it as such rather than claiming uniform improvement.
+
+**The yaw search step is the binding constraint on attitude recovery.** The translation grid and the yaw grid are not interchangeable. A search can only localise the truth to within half a grid step; whatever residual remains must be absorbed by the refinement, whose yaw basin is only ~0.7° (§II-C). If the yaw step is coarse, the quantisation residual exceeds the basin and the search "succeeds" while the pose stays wrong. We isolate this on a dense sweep of 2738 clean frames, fixing the offset at `d = 0.5 m, Δyaw = 1.0°` — exactly between two grid nodes, so the quantisation residual is maximal — with the range fixed at ±5° and only the step varied:
+
+| yaw step | fail (95% CI) | err p50 / p90 | residual yaw p50 / p90 | time |
+|---|---|---|---|---|
+| 2.5° | **40%** (38–41) | 0.019 / 2.501 m | 0.02° / 0.54° | 63 ms |
+| 1.25° | **12%** (11–13) | 0.012 / 0.740 m | 0.01° / 0.09° | 63 ms |
+| 0.625° | 13% (11–14) | 0.012 / 0.867 m | 0.01° / 0.10° | 70 ms |
+
+The failure rate falls by a factor of 3.3 when the step is halved, then saturates: the plateau sits where the half-step (≈0.6°) matches the refinement basin (~0.7°), which is exactly the rule. The yaw dimension is nearly free — the batched query is dominated by the translation grid, so doubling the yaw resolution leaves the time unchanged. This turns a claim we could have made falsely ("attitude is robust") into an operating rule: **yaw step ≤ ½ refinement yaw basin**, applied in our deployment by moving the tracking step from 2.5° to 1.25°.
 
 ---
 
 ## V. Acceptance: Turning Silent Failure into a Detected One
 
-A recovery method that still fails 5–10% of the time is only useful if the residual failures are **detectable**. The dangerous case is not a pose that is obviously wrong; it is a pose that is wrong by 1–3 m while reporting a high inlier ratio. We therefore ask: which online signal separates correct from incorrect registrations, and at what operating point?
+A recovery method that still fails 4–12% of the time is only useful if the residual failures are **detectable**. The dangerous case is not a pose that is obviously wrong; it is a pose that is wrong by 1–3 m while reporting a high inlier ratio. We therefore ask: which online signal separates correct from incorrect registrations, and at what operating point?
 
 **Data.** 96 frames with `base < 0.12` m, each perturbed by 12 random offsets (0.2–3.0 m, yaw ±8°) → **1152 registrations**, 946 successful (82.1%) under the relative criterion.
 
@@ -195,11 +254,11 @@ The ordering is monotone, and the pure-ICP and full intervals do not overlap —
 | 4–6 m/s | 60 | 30% |
 | 6–7 m/s | 15 | 33% |
 
-Below 4 m/s the method never fails; above it, roughly a third fail. The baseline error is similar in both bands (median 0.070 vs 0.066 m), so this is not "slow frames are cleaner data" — it is the physics of `d ≈ v·δ`: the same offset is relatively larger against a given basin at speed, and the residual failures concentrate in long straight sections where along-track geometry is genuinely ambiguous (consistent with the unidentifiability of `arXiv:2607.03699`). **This is the honest operating envelope of the method: it is a mid-to-low-speed recovery, and we say so.**
+Below 4 m/s the method never fails; above it, roughly a third fail. The baseline error is similar in both bands (median 0.070 vs 0.066 m), so this is not "slow frames are cleaner data" — and since these offsets are injected, it is not a delay effect either. The residual failures concentrate in long straight sections where along-track geometry is genuinely ambiguous (consistent with the established unidentifiability of along-track motion). **This is the honest operating envelope of the method: it is a mid-to-low-speed recovery, and we say so.**
 
 **Parameter robustness.** After fixing the two defects below, most parameters are flat: step 0.5–1.5 all give 23%, range ≥ 2 m gives 22–24%, map voxel ≥ 0.25 gives 22–23%. Two settings matter and must be respected: **yaw coverage ≥ 6°** (±0° gives 45% — the yaw component of the offset is real, not noise) and **scoring points ≥ 100** (50 points give 36%). Step 2.0 m degrades (32%), consistent with the kernel-width coupling below.
 
-**Timing.** Search 14.9 ms + refinement 46.5 ms ≈ **61 ms/frame**, 61% of a 100 ms (10 Hz) budget, and independent of offset magnitude. The dominant cost is the refinement, which is a fixed cost of doing metric registration at all; the search adds ~15 ms to buy out-of-basin recovery. Profiling the naive alternatives: prebuilding a KD-tree per query (Open3D-style) costs 870 ms; using `distance_upper_bound` to prune shrinks the basin artificially; the batched `workers=-1` query is the single largest speedup (8× over single-threaded).
+**Timing.** Search 14.5 ms + refinement 49.2 ms ≈ **64 ms/frame**, 64% of a 100 ms (10 Hz) budget, and independent of offset magnitude. The dominant cost is the refinement, which is a fixed cost of doing metric registration at all; the search adds ~15 ms to buy out-of-basin recovery, and refining the yaw grid by 2× (see §IV) leaves the total unchanged because the batched query is dominated by the translation grid. Profiling the naive alternatives: prebuilding a KD-tree per query (Open3D-style) costs 870 ms; using `distance_upper_bound` to prune shrinks the basin artificially; the batched `workers=-1` query is the single largest speedup (8× over single-threaded).
 
 **Two defects we found and fixed — reported because they are common.** (i) *Yaw about the map origin.* A naive candidate parameterisation rotates the pose about the world origin, `p' = R_z·(R_0·s + t_0)`. When the pose is far from the origin (median `|t_0| = 24.5` m here), an 8° yaw shifts the cloud by `2|t_0|sin(4°) ≈ 3.4` m — the entire search grid — so the grid contains no correctly-rotated candidate and the optimizer settles on a fixed pseudo-solution. Rotating about the pose's own frame, `p' = R_z·(R_0·s) + t_0 + (dx, dy, 0)`, removes the lever arm and nearly halves the failure rate (20.1% → 9.7%, paired). This is a low-cost, reproducible correctness fix for any correlative matcher operating far from the map origin. (ii) *Kernel width not coupled to step.* Fixing `σ` while the grid step `h` is coarse makes the true solution, which falls between nodes, score as absent; coupling `σ_eff = max(σ, 1.5·h)` removes the artefact and flattens the step sensitivity. Both are the kind of "engineering correctness" finding that silently biases benchmark numbers, and both were responsible for inflated failure rates in an earlier version of our own results.
 
@@ -209,27 +268,28 @@ Below 4 m/s the method never fails; above it, roughly a third fail. The baseline
 
 A closely related system is a multimodal asynchronous-fusion localizer for autonomous racing (TMECH 2026) that fuses LiDAR, GNSS and IMU on a Dallara EAV25 at Yas Marina (2.9 km, 20–70 m/s). It *compensates* delay — motion models, buffers, IMU-aided deskewing — but does not address the case where compensation is imperfect and the initial guess is already outside the basin. Our recovery step is complementary: it is what to run when the compensated guess is still wrong. Their reported +77% lateral error when switching is disabled is consistent with an uncorrected attitude/lateral component surviving a purely translational correction — the same "the guess is out of the basin" regime we target.
 
-A close parallel is a recent LiDAR-centric relocalization system for high-speed racing on a known track (Yas Marina, up to 70 m/s, mean registration < 20 ms on 150 k points) that attacks *latency* at the systems level: a GNSS-disciplined unified time base, GPU-accelerated deskewing, hash-based local-map retrieval and redundancy-aware sensor selection [26]. Our work is orthogonal and complementary — they reduce the size of the stale pose before registration; we recover the pose when that reduction is insufficient. Their 0.765 m mean GNSS-relative deviation is the same order as our ~1 m basin median, which is exactly the regime where "shrink the delay" stops being enough.
+A close parallel is a recent LiDAR-centric relocalization system for high-speed racing on a known track (Yas Marina, up to 70 m/s, mean registration < 20 ms on 150 k points) that attacks the stale prior at the systems level: a GNSS-disciplined unified time base, GPU-accelerated deskewing, hash-based local-map retrieval and redundancy-aware sensor selection [26]. Our work is complementary rather than competing — they shrink the error before registration; we recover the pose when that is insufficient. Their 0.765 m mean GNSS-relative deviation is the same order as our ~1 m translational basin median, i.e. exactly the regime where shrinking alone stops being enough. The distinction matters for our framing: we showed (§II-A) that a pipeline delay does not generally reach the prior on our platform, so the residual problem they and we both face is not the clock but the prior.
 
-Correlative (distance-field) scan matching is the Cartographer lineage; we adopt its core idea — score many hypotheses against a distance field without gradient descent — but for a different purpose (recovering a stale initial guess, not loop closure / submap alignment) and with a different engineering (one batched query, one refinement, no multi-resolution submaps). Multi-hypothesis / multi-start ICP and global registration (Go-ICP, TEASER) are the alternative to a grid search; we reject K-fold refinement on compute grounds in §IV and report the grid search as the cheaper robust option at this budget. The delay-observability literature [arXiv:2605.13266, arXiv:2607.03699] establishes that the delay itself is not identifiable under the constant-velocity straight-line motion that dominates racing; our method sidesteps the identifiability question entirely by not estimating the delay, only recovering from its geometric consequence.
+Correlative (distance-field) scan matching is the Cartographer lineage; we adopt its core idea — score many hypotheses against a distance field without gradient descent — but for a different purpose (recovering an out-of-basin prior, not loop closure / submap alignment) and with a different engineering (one batched query, one refinement, no multi-resolution submaps). Multi-hypothesis / multi-start ICP and global registration (Go-ICP, TEASER) are the alternative to a grid search; we reject K-fold refinement on compute grounds in §IV and report the grid search as the cheaper robust option at this budget. The delay-observability literature [arXiv:2605.13266, arXiv:2607.03699] shows the delay is not identifiable under the constant-velocity motion that dominates racing — a result we rely on, since it is one more reason not to build on delay estimation; our method does not estimate the delay at all, it recovers from the geometric consequence, and we additionally quantify that a causal predictor makes the translational consequence small to begin with.
 
 ---
 
 ## IX. Limitations
 
 - **Speed-bounded.** Measured failure is ~0% below 4 m/s and ~30% above it; the method is not claimed to solve high-speed, long-straight ambiguity. Closing that gap needs temporal or multi-sensor constraints, not a better single-frame search.
+- **Attitude recovery is quantised.** Our rule (yaw step ≤ ½ refinement basin) needs the basin, which is backend-dependent; a backend with a wider yaw basin would admit coarser steps but we did not measure it. The residual 12% at the operating point is structural ambiguity, not a tuning gap.
 - **Basin is backend-dependent.** All numbers are conditional on single-stage point-to-plane at `max_dist = 0.4`. A coarse-to-fine backend would widen the basin and change the absolute failure rates; the *method* (search + refine + accept) is backend-agnostic.
 - **`rms ≤ 0.12` needs recalibration** for a different map/backend/site; only the relative form `≈ 1.05 × rms_success_p99` is transferable.
 - **Vertical axis depends on map convention.** We handle it for maps built by the same LIO (`T_map_cinit.z ≈ 0`); a map from an independent source would need the convention re-established, and the `poll`/anchor choice re-validated.
 - **One platform, one primary site.** The cross-site transfer of the *method* is argued by construction, not measured on a second full map here; we flag this as the main external-validity gap.
-- **No hardware time sync** on the recording platform: relative offsets are injected and unaffected, but an absolute end-to-end latency recommendation would inherit an unknown constant.
-- **In-sweep motion distortion** is not modelled; where it dominates (high speed), the static offset probe and the delay sweep diverge, and the method inherits that divergence.
+- **Prior error sources are studied by injection.** The `/initialpose` gross errors are real (0.09–420 m, up to 178° yaw); their magnitudes are injected into clean scans rather than replayed live, because the recordings contain no matching loss-and-reset sequence.
+- **In-sweep motion distortion** is not modelled; where it dominates (high speed), the static offset probe and a live replay would diverge, and the method inherits that divergence.
 
 ---
 
 ## X. Conclusion
 
-Latency in LiDAR map localization is not primarily a scheduling problem but a registration-recovery problem: the stale pose is a rigid offset that exits the backend's convergence basin, at which point single-start ICP fails confidently and silently. We recast the task accordingly and give a three-part solution — a batched distance-field search that selects an in-basin seed without gradient descent, one point-to-plane refinement for metric accuracy, and a residual-based acceptance test that makes the residual failures detectable. The method cuts the large-offset failure rate from 41–100% to 5–10% over 0.5–3.0 m at 61 ms/frame, and accepts 82% of registrations at a 1.0% false-accept rate. We report the boundary at which it stops working (speed, along-track ambiguity) and a vertical-axis finding that a naive reading would have mis-attributed to the search. The overall lesson is that robustness to latency comes from *where you start the registration and how you verify it*, not from a perfect clock — which is fortunate, because the delay is often unobservable exactly when it matters.
+The robustness of LiDAR map localization is limited by the *prior*, not by the clock. We tested the latency story on our own system and it failed three ways: the deployed architecture does not carry a pipeline delay into the prior, the recordings are synchronised to 1.4 ms, and a causal constant-velocity predictor that sees only the past collapses a 100 ms translational staleness from 0.54 m to 0.011 m median. What survives prediction is the *attitude* channel — a 90th-percentile yaw residual of 0.82° against a measured refinement basin of 0.86° — and what triggers failure in practice is a missing or grossly wrong prior (`/initialpose` off by up to 420 m, or by 178° of heading). We therefore treat the problem as **registration recovery from an out-of-basin prior** and give a four-part solution: a batched distance-field search that selects an in-basin seed without gradient descent; one point-to-plane refinement for metric accuracy; the **yaw-step rule** (step ≤ ½ the refinement basin) that makes attitude recovery measurable rather than accidental, worth a factor of 3.3 in failure rate at no time cost; and a residual-based acceptance test that makes the remaining failures detectable. The method holds the large-offset failure rate at 4–12% over 0.5–3.0 m at ~64 ms/frame, and accepts 82% of registrations at a 1.0% false-accept rate. We report where it stops — speed-bounded above 4 m/s, along-track ambiguous on straights — and a vertical-axis finding that a naive reading would have mis-attributed to the search. The lesson is that robustness comes from *where you start the registration, at what angular resolution, and how you verify it* — not from a perfect clock, and not even from a perfect predictor.
 
 ---
 
@@ -252,11 +312,11 @@ number in any figure is hand-copied.
 | Item | Content | Source |
 |---|---|---|
 | Fig. 1 | Basin distribution (along/lat ECDF) | `a4_robust.json` |
-| Fig. 2 | Recovery vs offset: pure ICP vs this method | `a3_final.json` |
+| Fig. 2 | Recovery vs offset: pure ICP vs this method | `a3_final_newmetric.json` |
 | Fig. 3 | Acceptance: (a) rms histograms, (b) ROC rms/inlier/peak | `a2_roc.json` |
 | Fig. 4 | Vertical mode: (a) bad frames, (b) closed-loop LOST | `a5_z_refine.json`, `a5_z_closedloop.json` |
 | Fig. 5 | Speed-stratified failure rate | `a5_ablation.json` |
-| Table I | Recovery vs offset | `a3_final.json` |
+| Table I | Recovery vs offset | `a3_final_newmetric.json` |
 | Table II | Basin quantiles | `a4_robust.json` |
 | Table III | Signal AUC | `a2_roc.json` |
 | Table IV | Inlier band vs error | `a2_roc.json` |
@@ -281,7 +341,7 @@ frames. Median near 1 m, lower tail ~0.2 m.
 
 **Fig. 2.** Recovery from an injected offset with no delay in the loop. Pure
 single-start ICP fails 16% → 100% over 0.5–3.0 m (grey); the batched search +
-single refinement holds 5–10% (blue). Flatness in offset is the point.
+single refinement holds 4–12% (blue). Flatness in offset is the point.
 
 **Fig. 3.** Acceptance. (a) Refinement RMS residual separates correct from
 incorrect registrations (n=1152). (b) ROC: RMS (AUC 0.989) dominates the
