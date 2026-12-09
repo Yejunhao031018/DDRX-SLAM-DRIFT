@@ -9,9 +9,18 @@ normals_k: 10           # 法向估计近邻数
 smooth_alpha: 0.5       # 修正平滑系数（0.15 太阻尼，改 0.5 让配准"拉得动"）
 coarse_dist: 1.0        # 粗配准对应距离 (m)
 fine_dist: 0.4          # 精配准对应距离 (m)
-good_inlier: 0.40       # TRACKING 阈值
-lost_inlier: 0.20       # LOST 阈值
-max_rms: 0.25           # 残差上限 (m)
+good_inlier: 0.55       # TRACKING 阈值。依据 a6 时间留出标定：
+                        #   图内独立观测帧(奇数帧，未参与建图) inlier 最小 0.957、p5 0.979；
+                        #   场地外伪匹配 inlier 最高 0.29。取 0.55 落在 0.29~0.957 的
+                        #   真空带中部，正样本零误判、场外零漏判。
+lost_inlier: 0.45       # LOST 阈值。旧值 0.20 低于场地外伪匹配 inlier(0.29)，
+                        #   会让"图外"被当作有效跟踪并把伪位姿发出去（红线）。
+                        #   抬到 0.45：inlier<0.45 一律 LOST、冻结 T、不发布新位姿。
+max_rms: 0.25           # 残差上限 (m)。rms 只能粗筛（时间留出：真车独立观测 p95≈0.144，
+                        #   0.25m 错位 rms p5≈0.157），结构歧义型伪匹配 rms 可低到 0.12，
+                        #   无法单靠 rms 兜住"图内错解"，故主判据用 inlier。
+out_of_map_inlier: 0.55 # 可匹配性门控：精配 inlier 低于此且不属于首帧重定位时，
+                        #   直接判 OUT_OF_MAP（不更新 T、不发布位姿），与 good_inlier 同值。
 yaw_search_step: 5.0    # yaw 搜索步长 (deg)，每帧都开（粗配准对自相似结构更稳）
 yaw_search_range: 35.0  # yaw 搜索范围 (deg)
 jump_max_dist: 1.5      # 跟踪拒跳变：单帧平移增量上限 (m)。0.5 太严会拒掉正常纠偏

@@ -1221,9 +1221,18 @@ def main():
     alpha = rospy.get_param("~smooth_alpha", 0.15)
     coarse_dist = rospy.get_param("~coarse_dist", 1.0)
     fine_dist = rospy.get_param("~fine_dist", 0.4)
-    good_inlier = rospy.get_param("~good_inlier", 0.4)
-    lost_inlier = rospy.get_param("~lost_inlier", 0.2)
+    # 阈值默认值与 config/map_localizer.yaml 保持一致（历史上两处长期不一致，
+    # 导致"代码默认"与"线上实际"两套数字，论文口径都说不清）。
+    # 0.55/0.45 来自 a6 时间留出标定：图内独立观测 inlier min 0.957，
+    # 场地外伪匹配 max 0.29。旧 lost_inlier=0.2 < 0.29 → 场外会被当有效跟踪。
+    good_inlier = float(rospy.get_param("~good_inlier", 0.55))
+    lost_inlier = float(rospy.get_param("~lost_inlier", 0.45))
     max_rms = rospy.get_param("~max_rms", 0.25)
+    # 可匹配性门控（红线）：精配 inlier 低于此值 → 判 OUT_OF_MAP，冻结 T、不上报位姿。
+    # 依据 a6：图内独立观测 inlier 最低 0.932~0.957，场地外伪匹配最高 0.29，
+    # 0.55 落在真空带，零误伤。旧 lost_inlier=0.2 低于场外 inlier(0.29)，
+    # 会让"图外"被当有效跟踪并发布伪位姿——这是必须堵的洞。
+    out_of_map_inlier = float(rospy.get_param("~out_of_map_inlier", 0.55))
     yaw_search_step = rospy.get_param("~yaw_search_step", 5.0)
     yaw_search_range = rospy.get_param("~yaw_search_range", 35.0)
     jump_max_dist = rospy.get_param("~jump_max_dist", 0.5)
@@ -1909,6 +1918,23 @@ def main():
                 rospy.logerr_throttle(5.0, "[map_localizer] 配准异常：%s", e)
                 T_new, inlier, rms = state["T"], 0.0, 1e9   # 当 LOST 处理，不崩回调
             state["inlier"], state["rms"] = inlier, rms
+            # ---- 可匹配性门控（红线）----
+            # 跟踪阶段精配 inlier 跌破可匹配阈值：扫描与先验地图已无可靠对应关系
+            # （车在意料外的区域 / 场景剧变）。此时**绝不能**把 T_new 当有效位姿
+            # 更新并发出去——场地外伪匹配 inlier 可达 0.29，旧 lost_inlier=0.2 拦不住。
+            # 处理：冻结 T（不采纳 T_new），标 OUT_OF_MAP，计入 lost_count 以触发
+            # 找回/冻结。首帧重定位阶段（state["first"]）不走此门控：低 inlier
+            # 只是"还没搜到"，由下面的重定位逻辑继续尝试。
+            if (not state["first"]) and inlier < out_of_map_inlier:
+                state["label"] = "OUT_OF_MAP"
+                state["lost_count"] += 1
+                state["health"] = False
+                rospy.logwarn_throttle(2.0,
+                    "[map_localizer] OUT_OF_MAP：精配 inlier %.2f < 可匹配阈值 %.2f，"
+                    "冻结 T（%.1f,%.1f），不发布位姿", inlier, out_of_map_inlier,
+                    state["T"][0, 3], state["T"][1, 3])
+                publish(msg.header.stamp, pts, T_cb)
+                return
             if inlier < lost_inlier or rms > max_rms:
                 state["label"] = "LOST"
                 state["lost_count"] += 1
@@ -2143,60 +2169,64 @@ def main():
         state["T"], state["z_frozen"] = _apply_z(
             state["T"], T_cb_use, state["z_frozen"],
             ground_grid, sensor_height, z_mode, map_sensor_z, plane_z, refine_z_max)
+        # OUT_OF_MAP / LOST / LIO_BAD：T 已冻结或不可信。按红线**不输出位姿**
+        # （pose/marker/path 全停），只保留 status/health（明确报状态）+ 用冻结 T
+        # 发的 TF（值不跳变，LIO 下游仍可用）+ 对齐点云（可视化能看到"扫描对不上"）。
+        # RELOC/DEGRADED 仍在收敛或处于可匹配但边缘区，照常发布。
+        emit_pose = state["label"] not in ("OUT_OF_MAP", "LOST", "LIO_BAD", "INIT")
         send_tf(stamp)
         T = state["T"]
+        T_body = compose(T, T_cb_use) if T_cb_use is not None else T
+        if project_output_3dof:
+            T_body = project_3dof(T_body)
 
         ps = PoseWithCovarianceStamped()
         ps.header.stamp = stamp
         ps.header.frame_id = map_frame
-        T_body = compose(T, T_cb_use) if T_cb_use is not None else T
-        if project_output_3dof:
-            # 导航/标记用水平位姿：roll/pitch 归零，只保留 x/y/yaw/z；
-            # 雷达/IMU 的安装倾角仍在 TF 的 camera_init->aft_mapped 里，扫描对齐不受影响。
-            T_body = project_3dof(T_body)
-        ps.pose.pose.position = Point(T_body[0, 3], T_body[1, 3], T_body[2, 3])
-        ps.pose.pose.orientation = R_to_quat_msg(T_body[:3, :3])
-        ps.pose.covariance = _diag_cov(state["rms"], state["inlier"])
-        pub_pose.publish(ps)
+        if emit_pose:
+            ps.pose.pose.position = Point(T_body[0, 3], T_body[1, 3], T_body[2, 3])
+            ps.pose.pose.orientation = R_to_quat_msg(T_body[:3, :3])
+            ps.pose.covariance = _diag_cov(state["rms"], state["inlier"])
+            pub_pose.publish(ps)
 
-        # 车辆标记：品红箭头(朝向) + 亮黄立方体(位置)，便于在灰地图里一眼定位
-        m = Marker()
-        m.header.stamp = stamp
-        m.header.frame_id = map_frame
-        m.ns = "vehicle"
-        m.id = 0
-        m.type = Marker.ARROW
-        m.action = Marker.ADD
-        m.pose.position = Point(T_body[0, 3], T_body[1, 3], T_body[2, 3])
-        m.pose.orientation = R_to_quat_msg(T_body[:3, :3])
-        m.scale.x, m.scale.y, m.scale.z = 2.0, 0.5, 0.5
-        m.color.r, m.color.g, m.color.b, m.color.a = 1.0, 0.0, 1.0, 1.0
-        pub_marker.publish(m)
-        m2 = Marker()
-        m2.header.stamp = stamp
-        m2.header.frame_id = map_frame
-        m2.ns = "vehicle"
-        m2.id = 1
-        m2.type = Marker.CUBE
-        m2.action = Marker.ADD
-        m2.pose.position = Point(T_body[0, 3], T_body[1, 3], T_body[2, 3] + 0.6)
-        m2.pose.orientation.w = 1.0
-        m2.scale.x = m2.scale.y = m2.scale.z = 0.5
-        m2.color.r, m2.color.g, m2.color.b, m2.color.a = 1.0, 1.0, 0.0, 1.0
-        pub_marker.publish(m2)
+            # 车辆标记：品红箭头(朝向) + 亮黄立方体(位置)，便于在灰地图里一眼定位
+            m = Marker()
+            m.header.stamp = stamp
+            m.header.frame_id = map_frame
+            m.ns = "vehicle"
+            m.id = 0
+            m.type = Marker.ARROW
+            m.action = Marker.ADD
+            m.pose.position = Point(T_body[0, 3], T_body[1, 3], T_body[2, 3])
+            m.pose.orientation = R_to_quat_msg(T_body[:3, :3])
+            m.scale.x, m.scale.y, m.scale.z = 2.0, 0.5, 0.5
+            m.color.r, m.color.g, m.color.b, m.color.a = 1.0, 0.0, 1.0, 1.0
+            pub_marker.publish(m)
+            m2 = Marker()
+            m2.header.stamp = stamp
+            m2.header.frame_id = map_frame
+            m2.ns = "vehicle"
+            m2.id = 1
+            m2.type = Marker.CUBE
+            m2.action = Marker.ADD
+            m2.pose.position = Point(T_body[0, 3], T_body[1, 3], T_body[2, 3] + 0.6)
+            m2.pose.orientation.w = 1.0
+            m2.scale.x = m2.scale.y = m2.scale.z = 0.5
+            m2.color.r, m2.color.g, m2.color.b, m2.color.a = 1.0, 1.0, 0.0, 1.0
+            pub_marker.publish(m2)
 
-        # 轨迹：限速(2Hz) + 限长(3000)，避免无限增长拖慢 RViz（可视化越来越卡的主因）
-        now_s = stamp.to_sec()
-        if state["path_last"] is None or now_s - state["path_last"] >= 0.5:
-            state["path_last"] = now_s
-            pst = PoseStamped()
-            pst.header = ps.header
-            pst.pose = ps.pose.pose
-            path_msg.header.stamp = stamp
-            path_msg.poses.append(pst)
-            if len(path_msg.poses) > 3000:
-                path_msg.poses = path_msg.poses[-3000:]
-            pub_path.publish(path_msg)
+            # 轨迹：限速(2Hz) + 限长(3000)，避免无限增长拖慢 RViz（可视化越来越卡的主因）
+            now_s = stamp.to_sec()
+            if state["path_last"] is None or now_s - state["path_last"] >= 0.5:
+                state["path_last"] = now_s
+                pst = PoseStamped()
+                pst.header = ps.header
+                pst.pose = ps.pose.pose
+                path_msg.header.stamp = stamp
+                path_msg.poses.append(pst)
+                if len(path_msg.poses) > 3000:
+                    path_msg.poses = path_msg.poses[-3000:]
+                pub_path.publish(path_msg)
 
         aligned = transform_pts(T, scan_pts)
         pub_aligned.publish(pc2.create_cloud_xyz32(
@@ -2210,6 +2240,7 @@ def main():
         pub_status.publish(String(json.dumps(
             {"state": state["label"], "ready": bool(state["ready"]),
              "health": health,
+             "pose_valid": bool(emit_pose),
              "inlier": round(state["inlier"], 3), "rms": round(state["rms"], 3),
              "motion": round(state["motion"], 2), "lost": state["lost_count"],
              "z": round(T_body[2, 3], 2),
