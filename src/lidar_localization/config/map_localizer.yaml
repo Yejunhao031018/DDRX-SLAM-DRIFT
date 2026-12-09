@@ -63,11 +63,15 @@ open3d_method: point_to_plane   # open3d 用：point_to_plane（0.13 没有 gicp
 corr_range: 1.0        # 相关匹配平移搜索半径(m)，跟踪用
 corr_step: 0.5         # 相关匹配平移步长(m)
 corr_yaw_range: 5.0    # 相关匹配航向搜索范围(deg)，跟踪用
-corr_yaw_step: 2.5     # 相关匹配航向步长(deg)
+corr_yaw_step: 1.25    # 航向步长(deg)。必须 ≤ 精配 yaw 盆地(~0.7°)的一半：
+                       # 2.5° 时半步长 1.25° > 盆地，量化残差精配吃不掉
+                       # （a1_yawstep.json：d=0.5/1.0° 失败率 40%→12%，耗时 63ms 不变）
 corr_reloc_range: 5.0   # 重定位平移搜索半径(m)：±5m 内可靠（再大又慢又不稳）
 corr_reloc_step: 1.5   # 重定位平移步长(m)
 corr_reloc_yaw_range: 15.0  # 重定位航向搜索范围(deg)
-corr_reloc_yaw_step: 7.5    # 重定位航向步长(deg)
+corr_reloc_yaw_step: 7.5    # 重定位航向步长(deg)。
+                            # 注：a1_yawstep 只验证了 track 窗口(±5°/2.5°→1.25°)，
+                            # 重定位窗口的 yaw 步长尚未单独标定，暂不改，避免无据调参
 # ---- 层级重定位（向量化三级搜索，替代旧 try_scan_context 小窗匹配）----
 # 实测：旧路线把 SC 位姿当 T0 再小窗修正，窗口放大到 ±10 m/±180° 仍全失败
 # （inlier 0.01~0.18）；改层级搜索后 +120/-80 m 注入 err 1.74 -> 0.02 m。

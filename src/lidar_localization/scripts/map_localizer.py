@@ -805,7 +805,8 @@ def _corr_search(src, tree, T0, range_m, step_m, yaw_range_deg, yaw_step_deg, si
     Y = (bx[None, :] * sn[:, None] + by[None, :] * cs[:, None]) + t0[1] + c_dy[:, None]
     Z = np.broadcast_to(bz[None, :], (C, M)) + t0[2] + c_dz[:, None]
     P = np.stack([X, Y, Z], axis=-1).reshape(-1, 3)
-    d, _ = tree.query(P, workers=-1)
+    # 跨版本：scipy 0.19（车机）不认 workers/n_jobs，统一走 _kdtree_query 回退
+    d, _ = _kdtree_query(tree, P, workers=-1)
     sc = np.exp(-(d * d) / (sigma_eff * sigma_eff)).reshape(C, M).sum(axis=1)
 
     if prior_weight > 0.0:
@@ -1092,7 +1093,7 @@ def self_test_real(path):
     # 3) correlative（当前默认算法）：小初值 + 先验惩罚
     T_est3, inlier3, rms3, score3, score03 = correlative_multiscale_align(
         scan, pts, nrm, tree, T0,
-        corr=(1.0, 0.5), corr_yaw=(5.0, 2.5), fine=(0.4, 30),
+        corr=(1.0, 0.5), corr_yaw=(5.0, 1.25), fine=(0.4, 30),
         constrain_3dof=True, prior_weight=40.0, prefer_init=True)
     et3, er3 = _report(T_est3, T_true)
     print(f"  [correlative] 初值 0.3m/7° -> 平移 {et3*100:.2f}cm 旋转 {er3:.2f}° "
@@ -1224,7 +1225,7 @@ def main():
     corr_range = rospy.get_param("~corr_range", 1.0)
     corr_step = rospy.get_param("~corr_step", 0.5)
     corr_yaw_range = rospy.get_param("~corr_yaw_range", 5.0)
-    corr_yaw_step = rospy.get_param("~corr_yaw_step", 2.5)
+    corr_yaw_step = rospy.get_param("~corr_yaw_step", 1.25)
     corr_reloc_range = rospy.get_param("~corr_reloc_range", 5.0)
     # 重定位窗口的步长必须是 ~0.5 m 级：搜索只负责把种子送进点对面精配的
     # 收敛盆地（实测 ~1 m）。步长 1.0 m 时种子偏差中位 0.15 m（尚可），

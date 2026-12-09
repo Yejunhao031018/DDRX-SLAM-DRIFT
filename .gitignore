@@ -10,3 +10,6 @@ map/
 # 实验中间产物（可重建，体积大）
 experiments/**/*.npz
 experiments/**/*.log
+
+# LaTeX 编译中间产物
+docs/paper/latex/main.log
