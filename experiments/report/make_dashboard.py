@@ -932,6 +932,7 @@ A('<p class="dim">验证：把 lidar_poses 当位置查最近地图点 → 0.38�
 A('</div>')
 
 A('<div class="card"><h3 style="margin-top:0">z_mode 选错的代价（真实数据，不注入）</h3>')
+A('<p class="dim">口径：<b>隔离实验</b>（仅 3-DOF 精配，<b>无搜索</b>），只变 z 先验。</p>')
 A('<table><tr><th>z_mode</th><th>base &gt; 0.12 帧</th><th>p50</th><th>p90</th></tr>')
 A(_zrow('真值（T_map_body@inv(T_cb)）', _zc_true, True))
 A(_zrow('anchor（锁 const ≈0）', _zc_anch, True, bold=True))
@@ -974,6 +975,8 @@ A(f'<p><code>z_mode=auto</code> 判 <code>bad_height/bad_spread</code> 时原退
 A('</div>')
 
 A('<div class="card"><h3 style="margin-top:0">修复 2：新增 z_mode=refine（精配放开 z）</h3>')
+A('<p class="dim">口径：<b>端到端</b>（相关搜索 + 精配 + <code>_apply_z</code>，也就是部署路径）。'
+  '与上面隔离实验相差 1 帧（tk=138.6，搜索自己把位姿挪了），属正常。</p>')
 A('<p>anchor 锁偏置 + 精配把 z 在 ±<code>refine_z_max</code>(1.0 m) 内自校正，超容差回落。'
   '不是「搜索加 z」——搜索步长 0.5 m 比剩下坏帧的 z 偏差还大，搜不到；'
   '精配是连续优化，能解亚步长误差。端到端走真实函数验证：</p>')
@@ -998,7 +1001,7 @@ TODO = [
     ("A2 验收 ROC", "p-ok", "已重跑", "成功率 82%，rms≤0.12 已重标定并验证为拐点"),
     ("A4 盆地非地点属性", "p-ok", "可用", "ICC −0.22/−0.50 → 不能离线建场"),
     ("z 维真 bug（auto 退回 plane）", "p-ok", "已修", "退回 anchor；闭环 LOST 829→0"),
-    ("z_mode=refine", "p-ok", "已落地", "精配放开 z，22%→9%，逼近 oracle 7%"),
+    ("z_mode=refine", "p-ok", "已落地", "端到端 20/92→8/92（22%→9%），逼近 oracle 6/92（7%）"),
     ("两个缺陷本身", "p-ok", "已定稿", "杠杆项解析式 + 步长/σ 耦合，可写论文"),
     ("代码修正", "p-ok", "已落地", "5 处，自检通过"),
 ]

@@ -245,6 +245,7 @@ a { color:#58a6ff; }
 <p class="dim">验证：把 lidar_poses 当位置查最近地图点 → 0.38–0.83 m（是车体在结构里）；若当 T_map_cinit 用再乘 T_cb 得 body → tk=290 时离最近点 304 m（子图取空）。</p>
 </div>
 <div class="card"><h3 style="margin-top:0">z_mode 选错的代价（真实数据，不注入）</h3>
+<p class="dim">口径：<b>隔离实验</b>（仅 3-DOF 精配，<b>无搜索</b>），只变 z 先验。</p>
 <table><tr><th>z_mode</th><th>base &gt; 0.12 帧</th><th>p50</th><th>p90</th></tr>
 <tr><td>真值（T_map_body@inv(T_cb)）</td><td class="okc">5 / 92 (5%)</td><td>0.017</td><td>0.064</td></tr>
 <tr><td><b>anchor（锁 const ≈0）</b></td><td class="okc">19 / 92 (21%)</td><td>0.033</td><td>0.288</td></tr>
@@ -264,6 +265,7 @@ a { color:#58a6ff; }
 <p><code>z_mode=auto</code> 判 <code>bad_height/bad_spread</code> 时原退回 <code>plane</code>，改为退回 <code>auto_fallback_z_mode</code>（默认 <code>anchor</code>）。依据：漂图 anchor 19/92、plane 84/92。plane 只适合「平坦且 z 不漂」的图（v4）。</p>
 </div>
 <div class="card"><h3 style="margin-top:0">修复 2：新增 z_mode=refine（精配放开 z）</h3>
+<p class="dim">口径：<b>端到端</b>（相关搜索 + 精配 + <code>_apply_z</code>，也就是部署路径）。与上面隔离实验相差 1 帧（tk=138.6，搜索自己把位姿挪了），属正常。</p>
 <p>anchor 锁偏置 + 精配把 z 在 ±<code>refine_z_max</code>(1.0 m) 内自校正，超容差回落。不是「搜索加 z」——搜索步长 0.5 m 比剩下坏帧的 z 偏差还大，搜不到；精配是连续优化，能解亚步长误差。端到端走真实函数验证：</p>
 <table><tr><th>配置</th><th>base&gt;0.12 帧</th><th>p50</th><th>p90</th></tr>
 <tr><td>anchor（正确基线）</td><td class="okc">20 / 92 (22%)</td><td>0.034</td><td>0.621</td></tr>
@@ -282,7 +284,7 @@ a { color:#58a6ff; }
 <tr><td>A2 验收 ROC</td><td><span class="pill p-ok">已重跑</span></td><td class="dim">成功率 82%，rms≤0.12 已重标定并验证为拐点</td></tr>
 <tr><td>A4 盆地非地点属性</td><td><span class="pill p-ok">可用</span></td><td class="dim">ICC −0.22/−0.50 → 不能离线建场</td></tr>
 <tr><td>z 维真 bug（auto 退回 plane）</td><td><span class="pill p-ok">已修</span></td><td class="dim">退回 anchor；闭环 LOST 829→0</td></tr>
-<tr><td>z_mode=refine</td><td><span class="pill p-ok">已落地</span></td><td class="dim">精配放开 z，22%→9%，逼近 oracle 7%</td></tr>
+<tr><td>z_mode=refine</td><td><span class="pill p-ok">已落地</span></td><td class="dim">端到端 20/92→8/92（22%→9%），逼近 oracle 6/92（7%）</td></tr>
 <tr><td>两个缺陷本身</td><td><span class="pill p-ok">已定稿</span></td><td class="dim">杠杆项解析式 + 步长/σ 耦合，可写论文</td></tr>
 <tr><td>代码修正</td><td><span class="pill p-ok">已落地</span></td><td class="dim">5 处，自检通过</td></tr>
 </table></div>
