@@ -1,1 +1,1 @@
-window.STATUS = {"state": "done", "task": "A1-e3 reloc 两级 yaw", "done": 92, "total": 92, "logs": [], "note": "90 帧 × 3 策略 × 5 dyaw", "started": 1796727431.6064785, "updated": 1796817558.7818983};
+window.STATUS = {"state": "done", "task": "A3 基线对照", "done": 92, "total": 92, "logs": [], "note": "78 帧完成", "started": 1796727431.6064785, "updated": 1796827224.2025468};
