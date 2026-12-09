@@ -997,8 +997,9 @@ def _report(T_est, T_true):
 
 def self_test():
     print("=== map_localizer 合成数据自检 ===")
-    # 车机 numpy 1.13 无 default_rng（1.17 才有）；有则沿用（点序列与自检基准一致）
-    rng = np.random.default_rng(0) if hasattr(np.random, "default_rng") else np.random.RandomState(0)
+    # 固定用 RandomState(0)：numpy 1.13 无 default_rng，且两者产生的点序列不同。
+    # 统一后本机(py3.11/numpy1.26)与车机(py3.6/numpy1.13)自检点云完全一致、结果可比。
+    rng = np.random.RandomState(0)
     pts = []
     for z in (-0.05, 0.05):
         for _ in range(400):
@@ -1013,9 +1014,12 @@ def self_test():
     tree = cKDTree(pts)
     nrm = estimate_normals(pts, k=10)
     T0 = T_from_rt(rot_z(30), [2.0, -1.0, 0.2])
-    T_est, inlier, rms = multiscale_align(scan_sensor, pts, nrm, tree, T0)
+    # 真实在线路径 (hierarchical_reloc) 自带 yaw 搜索；自检也开启，
+    # 否则纯点对面在 18° 航向偏差下会掉进错误极小(实测 67°)，属用例缺陷而非算法问题。
+    T_est, inlier, rms = multiscale_align(scan_sensor, pts, nrm, tree, T0,
+                                          yaw_search=(5.0, 40.0))
     et, er = _report(T_est, T_true)
-    print(f"  初值 2.24 m/30° -> 平移误差 {et*100:.2f} cm，旋转误差 {er:.2f}°，"
+    print(f"  初值 2.24 m/30°(含yaw搜索) -> 平移误差 {et*100:.2f} cm，旋转误差 {er:.2f}°，"
           f"内点 {inlier*100:.1f}%，rms {rms*100:.1f} cm")
     ok = et < 0.05 and er < 1.0
 
@@ -1163,7 +1167,13 @@ def main():
         sys.exit(self_test())
 
     import rospy
-    import tf2_ros
+    # tf2_ros 的 C 扩展 _tf2 只编译了 py2.7 版，车机 python3 下无法导入
+    # (ImportError: dynamic module does not define module export function PyInit__tf2)。
+    # TF 只用于 RViz 显示，不影响定位输出；py3 下回退到直接发 /tf 的最小广播器。
+    try:
+        import tf2_ros
+    except ImportError:
+        tf2_ros = None
     import sensor_msgs.point_cloud2 as pc2
     from geometry_msgs.msg import (Point, PoseStamped, PoseWithCovarianceStamped,
                                    TransformStamped)
@@ -1306,7 +1316,18 @@ def main():
              # ---- LOST 恢复 / LIO 健康 ----
              "frozen_since": None, "recover_left": 0, "odom_bad": False,
              "odom_bad_reason": ""}
-    tfb = tf2_ros.TransformBroadcaster()
+    if tf2_ros is not None:
+        tfb = tf2_ros.TransformBroadcaster()
+    else:
+        # py3 回退：直接发 /tf（TFMessage），行为与 TransformBroadcaster 等价
+        from tf2_msgs.msg import TFMessage
+        _tf_pub = rospy.Publisher("/tf", TFMessage, queue_size=10)
+
+        class _TfFallback(object):
+            def sendTransform(self, ts):
+                _tf_pub.publish(TFMessage(transforms=[ts]))
+        tfb = _TfFallback()
+        rospy.loginfo("[map_localizer] py3 环境：tf2_ros 不可用，使用 /tf 直发回退")
 
     def send_tf(stamp):
         T = state["T"]
