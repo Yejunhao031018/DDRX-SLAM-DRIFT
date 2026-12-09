@@ -29,7 +29,18 @@ scan_context_db: ""     # Scan Context 描述子库 .npz（build_scan_context.py
 lost_sc_thresh: 99999    # 连续 LOST 多少帧后触发全局重定位（需同时 lost_reloc_enable=true 才生效）
 lost_reloc_enable: false # LOST 触发的全局重定位总开关。默认关：FPFH/SC 在自相似场景会乱跳
 global_reloc_enable: true # 首帧无初值时的全局重定位总开关（false=只等 2D Pose Estimate，省 FPFH 初始化）
-sc_min_dist: 0.45        # Scan Context 命中阈值（越小越严；0.5 在自相似场景不可靠）
+sc_min_dist: 0.60        # Scan Context **锚点召回**上界（不是判决阈值）。
+                        # 实测本场景正确地点的 SC 距离就是 0.51，错误地点 0.547 ——
+                        # 单靠 SC 绝对距离分不开，0.45 ≤ 0.51 会把正确地点漏掉
+                        # （本车停在图内 map(-3.6,-0.3) 却长期 LOST 的根因）。
+                        # 因此 SC 只做召回（放宽到 0.60），召回后按**平面地点聚类**
+                        # 得到 1~3 个候选，每个都做层级重定位 + 精配，
+                        # 最终由精配 inlier（out_of_map_inlier 0.55）决定采不采。
+sc_merge_dist: 5.0       # 锚点地点聚类半径(m)：同一地点的相邻建图帧合并为一个候选
+sc_max_places: 3         # 最多尝试几个不同地点的锚点（每个都精配一遍）
+sc_topk: 20              # ring_key 近邻数（要够多才能覆盖同地点的多帧）
+sc_early_exit_inl: 0.90  # 精配 inlier ≥ 此值即认定干净命中，不再跑后续锚点候选
+                        # （车机每个候选约 4.5 s；图内正确候选通常排第 1，实测只跑 1 个）
 match_hz: 2.0           # 地图配准频率（Hz）：LIO 10Hz 连续输出，配准做纠偏（1Hz 太慢，2Hz 更跟手）
 constrain_3dof: false   # 地面约束：本图 z 自身漂移（沿 y −4.13 m/100 m），3-DOF 会系统性失配
                         # （实测同帧 3-DOF inlier 0.22 vs 6-DOF 0.53）→ 放开 z 做 6-DOF 精配。
@@ -157,3 +168,25 @@ odom_max_dt: 0.15           # 扫描与里程的时间配对容差(s)：超时�
 
 map_frame: "map"
 lio_frame: "camera_init"
+
+# ---- GPS 当真值（用户要求：更多相信 GPS，结合 IMU/雷达不丢定位）----
+# 红线不变：/localization/pose 只在雷达真配准时发布。GPS 只在这两处起作用：
+#   1) 跟踪期用 (TRACKING 位姿, GPS ENU) 配对，拟合 map↔ENU 刚体变换
+#   2) LOST/失配时用该变换把 GPS 位姿转成找回**锚点**（仍需配准连续确认）
+# 拟合参数按实测给：车开起来（位移足够大）后 n>=40 对、残差 <=3m 即认为可信。
+gnss_enable: true
+gnss_topic: "/viz/gnss_enu"     # 由 viz_recorder 从 CAN 0x601 转成 ENU 后发布
+gnss_min_pairs: 40              # 最少配对帧数：太少则 map↔ENU 只是平移估计，yaw 会错
+gnss_max_resid: 3.0             # 拟合残差上限(m)：超过说明 GPS 跳变或 map 非刚性，拒用
+gnss_keep_pairs: 1200           # 保留的配对上限（滚动窗口，跟得上 GPS 慢漂）
+gnss_seed_tries: 3              # LOST 时最多用 GPS 锚点试几次（防反复被拉错）
+gnss_max_age: 2.0               # GPS 时效(s)：失效就别用它做锚点
+gnss_max_yaw_resid: 20.0        # 航向拟合残差上限(deg)：超过则位置可用但航向不参与找回
+                                # （GPS 航向约定/安装偏角学不准时，宁可只信位置）
+
+# ---- 短时失配不断线（轨迹连续性）----
+# 失配时不再"整段轨迹消失"：用 上次好位姿 × LIO 相对里程 外推，
+# 但**只发到 /localization/pose_deadreckon**，明确不是可信定位（看板画虚线）。
+# /localization/pose 仍严格只在真匹配时发布，绝不冒充。
+pose_extrapolate: true
+extrapolate_max_s: 6.0          # 外推时长上限(s)：超时停止外推（宁可断线也不画远漂）

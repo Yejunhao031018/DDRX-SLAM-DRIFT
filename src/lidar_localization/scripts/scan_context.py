@@ -78,43 +78,94 @@ class ScanContextDB(object):
         z = np.load(path)
         return cls(z["descriptors"], z["ring_keys"], z["poses"], z["yaws"])
 
-    def query(self, points, topk=10, min_dist=0.45):
-        """检索一帧扫描（传感器系）的全局位姿。
-
-        返回 (T_map_body 4×4, distance) 或 (None, None)。
-        T_map_body 是"机体系在 map 中的位姿"（含相对航向修正）。
-
-        除了绝对距离阈值，还做"最优/次优比"门控：自相似场景里最优和次优
-        很接近时（例如 0.50 vs 0.52），说明匹配歧义，宁可判未命中也不要乱跳。
-        """
-        if len(self.poses) == 0:
-            return None, None
+    def _rank(self, points, topk=20):
+        """对一帧扫描做描述子检索，返回按距离升序的 [(dist, idx, shift)]。"""
         Iq = compute_descriptor(points)
         rk = ring_key(Iq)
-        _, idxs = self.tree.query(rk, k=min(topk, len(self.poses)))
+        _, idxs = self.tree.query(rk, k=min(max(1, topk), len(self.poses)))
         idxs = np.atleast_1d(idxs)
-        best_i, best_d, best_shift = -1, 1e9, 0
-        dists = []
+        ranked = []
         for i in idxs:
             d, shift = distance(Iq, self.descriptors[i])
-            dists.append(d)
-            if d < best_d:
-                best_i, best_d, best_shift = int(i), d, shift
-        if best_d > min_dist:
-            return None, best_d
-        dists.sort()
-        if len(dists) > 1 and best_d > 0.85 * dists[1] + 0.05:
-            return None, best_d
-        # 相对航向修正：query_yaw = candidate_yaw + Δyaw
-        dyaw = yaw_offset_from_shift(best_shift)
-        yaw = self.yaws[best_i] + dyaw
-        T = self.poses[best_i].copy()
-        # 用修正后的航向替换候选帧的航向（位置保持候选帧位置，即"我在哪一段"）
+            ranked.append((float(d), int(i), int(shift)))
+        ranked.sort()
+        return ranked
+
+    def _place_pose(self, idx, shift):
+        """由候选帧 idx + 列移位 shift 还原 T_map_body（位置取候选帧，航向做移位修正）。"""
+        dyaw = yaw_offset_from_shift(shift)
+        yaw = self.yaws[idx] + dyaw
+        T = self.poses[idx].copy()
         R = np.array([[np.cos(yaw), -np.sin(yaw), 0.0],
                       [np.sin(yaw), np.cos(yaw), 0.0],
                       [0.0, 0.0, 1.0]])
         T[:3, :3] = R
-        return T, best_d
+        return T
+
+    def query_candidates(self, points, topk=20, min_dist=0.60,
+                         merge_dist=5.0, max_places=3):
+        """检索一帧扫描，返回**不同地点**的锚点候选 [(T_map_body, dist), ...]。
+
+        为什么要有这个方法（实测得出，别退回旧实现）：
+          旧 `query()` 直接把 topk 里的原始距离排序，再用
+          `best > 0.85*second + 0.05` 判"歧义"。但**同一地点的相邻建图帧**
+          距离几乎相同（本例 0.5128 vs 0.5168，比值 1.008），这条门控会把
+          最可信的命中判成歧义、直接丢弃 —— 实测本车停在图内 map(-3.6,-0.3)，
+          SC 最佳与次佳都在该处，却因此被判未命中，定位长期 LOST。
+
+          真正的歧义应看**不同地点**：先按平面位置聚类（merge_dist 内算同一
+          地点），再比较"最优地点"与"次优地点"。同时把相对距离阈值放宽到
+          min_dist（默认 0.60），安全性交给下游精配 inlier 门控
+          （out_of_map_inlier 0.55；实测图内 0.981 / 图外 0.271，区分干净）。
+        """
+        if len(self.poses) == 0:
+            return []
+        ranked = self._rank(points, topk=topk)
+        if not ranked:
+            return []
+        best_d = ranked[0][0]
+        if best_d > min_dist:
+            return []
+        # 按地点聚类（取每个地点的最优帧）
+        places = []
+        for d, i, s in ranked:
+            p = self.poses[i][:3, 3]
+            hit = None
+            for pl in places:
+                if np.linalg.norm(p[:2] - pl["pos"][:2]) < merge_dist:
+                    hit = pl
+                    break
+            if hit is None:
+                places.append({"pos": p, "d": d, "i": i, "shift": s})
+        if not places:
+            return []
+        # 歧义门控：最优地点 vs 次优**不同地点**
+        if len(places) > 1 and places[0]["d"] > 0.85 * places[1]["d"] + 0.05:
+            return []
+        out = []
+        for pl in places[:max_places]:
+            if pl["d"] > min_dist:
+                continue
+            out.append((self._place_pose(pl["i"], pl["shift"]), pl["d"]))
+        return out
+
+    def query(self, points, topk=10, min_dist=0.45):
+        """检索一帧扫描的全局位姿（单锚点，兼容旧调用）。
+
+        返回 (T_map_body 4×4, distance) 或 (None, distance)。
+        歧义门控改为按**不同地点**比较（见 query_candidates）。
+        """
+        if len(self.poses) == 0:
+            return None, None
+        ranked = self._rank(points, topk=topk)
+        if not ranked:
+            return None, None
+        best_d = ranked[0][0]
+        cands = self.query_candidates(points, topk=topk, min_dist=min_dist,
+                                     max_places=1)
+        if not cands:
+            return None, best_d
+        return cands[0][0], cands[0][1]
 
 
 def yaw_from_R(R):

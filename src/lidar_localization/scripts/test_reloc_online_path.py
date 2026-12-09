@@ -67,30 +67,46 @@ def load_first_frame(bag_path):
 
 
 def reloc_online_path(pts_s, Tcb_s, map_pts, map_normals, tree, sc_db, P, echo=False):
-    """完全复刻在线节点 try_scan_context 的调用序列（见 map_localizer.py）。"""
+    """完全复刻在线节点 try_scan_context 的调用序列（见 map_localizer.py）。
+
+    新路径（sc_min_dist 0.60 + 多地点候选 + 精配门控）：
+      SC 只做锚点召回 → 按平面地点聚类得到 1~3 个候选 → 每个都层级重定位+精配
+      → 取精配 inlier 最大者 → 低于 out_of_map_inlier 则拒绝。
+    """
     scan_sensor = M.transform_pts(M.t_inverse(Tcb_s), pts_s)
-    T_mb, dist = sc_db.query(scan_sensor, topk=10, min_dist=P["sc_min_dist"])
-    if T_mb is None:
+    cands = sc_db.query_candidates(
+        scan_sensor, topk=P.get("sc_topk", 20), min_dist=P["sc_min_dist"],
+        merge_dist=P.get("sc_merge_dist", 5.0),
+        max_places=P.get("sc_max_places", 3))
+    if not cands:
         return None, None, None
-    anchor = T_mb[:3, 3].copy()
     pts_use = pts_s
     sn, _ = M.estimate_features(pts_s, k=min(10, len(pts_s) - 1))
     fg = pts_s[np.abs(sn[:, 2]) < P["ground_nz_thresh"]]
     if len(fg) >= 50:
         pts_use = fg
-    T_c, inl_c = M.hierarchical_reloc(
-        pts_use, tree, anchor_pos=anchor, t_cb=Tcb_s[:3, 3],
-        xy_r=P["reloc_xy"], xy_step=P["reloc_xy_step"],
-        z_r=P["reloc_z"], z_step=P["reloc_z_step"],
-        yaw_step=P["reloc_yaw_step"], n_coarse=P["reloc_n_coarse"],
-        xy_step3=P["reloc_xy_step3"], z_step3=P["reloc_z_step3"],
-        yaw_step3=P["reloc_yaw_step3"], n_coarse3=P["reloc_n_coarse3"],
-        gate1=0.5, gate2=0.4, workers=P["reloc_workers"],
-        log=(lambda s: print("      " + s)) if echo else None)
-    T_f, inl_f, rms_f = M.multiscale_refine(
-        T_c, pts_use, map_pts, map_normals, tree,
-        fine_dist=(1.5, 0.8, 0.4, 0.2), gate=0.4, iters=30)
-    return T_f, inl_f, rms_f
+    best = None
+    for T_cand, _d in cands:
+        anchor = T_cand[:3, 3].copy()
+        T_c, inl_c = M.hierarchical_reloc(
+            pts_use, tree, anchor_pos=anchor, t_cb=Tcb_s[:3, 3],
+            xy_r=P["reloc_xy"], xy_step=P["reloc_xy_step"],
+            z_r=P["reloc_z"], z_step=P["reloc_z_step"],
+            yaw_step=P["reloc_yaw_step"], n_coarse=P["reloc_n_coarse"],
+            xy_step3=P["reloc_xy_step3"], z_step3=P["reloc_z_step3"],
+            yaw_step3=P["reloc_yaw_step3"], n_coarse3=P["reloc_n_coarse3"],
+            gate1=0.5, gate2=0.4, workers=P["reloc_workers"],
+            log=(lambda s: print("      " + s)) if echo else None)
+        T_f, inl_f, rms_f = M.multiscale_refine(
+            T_c, pts_use, map_pts, map_normals, tree,
+            fine_dist=(1.5, 0.8, 0.4, 0.2), gate=0.4, iters=30)
+        if np.isfinite(inl_f) and (best is None or inl_f > best[1]):
+            best = (T_f, inl_f, rms_f)
+    if best is None:
+        return None, None, None
+    if best[1] < P.get("out_of_map_inlier", 0.55):
+        return None, best[1], best[2]
+    return best
 
 
 def main():
@@ -103,7 +119,8 @@ def main():
     ap.add_argument("--echo", action="store_true")
     a = ap.parse_args()
 
-    P = dict(sc_min_dist=0.45, ground_nz_thresh=0.3,
+    P = dict(sc_min_dist=0.60, sc_merge_dist=5.0, sc_max_places=3, sc_topk=20,
+             out_of_map_inlier=0.55, ground_nz_thresh=0.7,
              reloc_xy=10.0, reloc_xy_step=2.5, reloc_z=2.0, reloc_z_step=1.0,
              reloc_yaw_step=7.5, reloc_n_coarse=a.n_coarse,
              reloc_xy_step3=0.2, reloc_z_step3=0.1, reloc_yaw_step3=0.5,

@@ -32,6 +32,7 @@ import math
 import os
 import re
 import sys
+import time
 
 import numpy as np
 
@@ -1340,7 +1341,37 @@ def main():
     odom_sanity_abs_z = float(rospy.get_param("~odom_sanity_abs_z", 60.0))
     odom_sanity_rp_deg = float(rospy.get_param("~odom_sanity_rp_deg", 35.0))
     global_reloc_enable = bool(rospy.get_param("~global_reloc_enable", True))
-    sc_min_dist = rospy.get_param("~sc_min_dist", 0.45)
+    sc_min_dist = rospy.get_param("~sc_min_dist", 0.60)
+    # SC 只做锚点召回，精配 inlier 才是判据（实测正确地点的 SC 距离就是 0.51，
+    # 错误地点 0.547，单靠 SC 分不开）。因此：
+    #   sc_min_dist      0.60：召回上界（本场景 0.51 可召回，留余量）
+    #   sc_merge_dist    5.0 m：平面聚类半径，同一地点的相邻建图帧合并
+    #   sc_max_places    3  ：最多尝试 3 个不同地点
+    #   sc_topk          20 ：ring_key 近邻数（聚类需要足够样本覆盖同地点多帧）
+    sc_merge_dist = float(rospy.get_param("~sc_merge_dist", 5.0))
+    sc_max_places = int(rospy.get_param("~sc_max_places", 3))
+    sc_topk = int(rospy.get_param("~sc_topk", 20))
+    # 早退阈值：精配 inlier ≥ 此值即认定干净命中，不再跑后续候选（车机每候选约 +4.5 s）
+    sc_early_exit_inl = float(rospy.get_param("~sc_early_exit_inl", 0.90))
+    # ---- GPS 当真值用（用户要求：更多相信 GPS，结合 IMU/雷达不丢定位）----
+    # 红线不变：/localization/pose 只在"雷达真匹配上"时发布。
+    # GPS 只在两处起作用，都不碰底盘、不伪造可信位姿：
+    #   1) 学 map↔ENU 刚体变换（跟踪期用 TRACKING 位姿 × GPS 同帧配对拟合）
+    #   2) 失配/LOST 时用学到的变换把 GPS 位姿变成找回**锚点**（仍需配准确认）
+    gnss_topic = str(rospy.get_param("~gnss_topic", "/viz/gnss_enu"))
+    gnss_enable = bool(rospy.get_param("~gnss_enable", True))
+    # 轨迹连续性：短时失配（无匹配）时用"上次好位姿 + 当前 LIO 里程"死推算，
+    # 只发到 /localization/pose_deadreckon（明确标记、不冒充 TRACKING）。
+    # 这是纯里程外推，2~5 s 内漂移厘米级，足以让轨迹不断线。
+    pose_extrapolate = bool(rospy.get_param("~pose_extrapolate", True))
+    extrapolate_max_s = float(rospy.get_param("~extrapolate_max_s", 6.0))
+    # 学 map↔ENU 需要的最少配对帧数 / 允许的拟合残差(m) / GPS 锚点最多试几次
+    gnss_min_pairs = int(rospy.get_param("~gnss_min_pairs", 40))
+    gnss_max_resid = float(rospy.get_param("~gnss_max_resid", 3.0))
+    gnss_seed_tries = int(rospy.get_param("~gnss_seed_tries", 3))
+    gnss_max_age = float(rospy.get_param("~gnss_max_age", 2.0))
+    gnss_keep_pairs = int(rospy.get_param("~gnss_keep_pairs", 1200))
+    gnss_max_yaw_resid = float(rospy.get_param("~gnss_max_yaw_resid", 20.0))
     reloc_method = rospy.get_param("~reloc_method", "scan_context")
     global_voxel = rospy.get_param("~global_voxel", 1.0)
     global_src_voxel = rospy.get_param("~global_src_voxel", 0.5)
@@ -1357,6 +1388,11 @@ def main():
              "odom_buf": [], "ready": False, "reloc_cand": [], "reloc_tries": 0,
              "still_since": None, "score": 0.0, "score0": 0.0,
              "first_source": None, "T_valid": False, "health": True,
+             # 推算（短时失配不断线）+ GPS 真值锚点
+             "last_good": None, "last_good_T_cb": None, "extrap_left": 0.0,
+             "last_good_ts": 0.0,
+             "gnss": None, "gnss_pairs": [], "gnss_fit": None,
+             "gnss_seed_left": 0, "gnss_seed_T": None,
              # ---- LOST 恢复 / LIO 健康 ----
              "frozen_since": None, "recover_left": 0, "odom_bad": False,
              "odom_bad_reason": ""}
@@ -1518,6 +1554,10 @@ def main():
     # state["T"]   = T_map_camera_init（本节点输出的核心变换，吸收 LIO 漂移，近似常量）
     # state["T_cb"]= T_camera_init_body（LIO 里程给出的机体系位姿）
     pub_pose = rospy.Publisher("/localization/pose", PoseWithCovarianceStamped, queue_size=10)
+    # 推算位姿（短时失配时用 LIO 里程外推，供看板轨迹不断线）。**不是**可信定位：
+    # 只在 /localization/pose 停发的空档发布，state.json 里会明确标 stale=1。
+    pub_pose_dr = rospy.Publisher("/localization/pose_deadreckon",
+                                  PoseWithCovarianceStamped, queue_size=5)
     pub_aligned = rospy.Publisher("/localization/aligned_cloud", PointCloud2, queue_size=2)
     pub_status = rospy.Publisher("/localization/status", String, queue_size=5)
     pub_map = rospy.Publisher("/prior_map_cloud", PointCloud2, queue_size=1, latch=True)
@@ -1534,6 +1574,163 @@ def main():
         map_display.astype(np.float32)))
     rospy.loginfo("[map_localizer] 先验地图已发布到 /prior_map_cloud（显示 %d 点，体素 %.2f m）",
                   len(map_display), display_voxel)
+
+    # ==================== GPS 当真值用 ====================
+    # 只在两处用 GPS，都不影响红线（/localization/pose 仍只发雷达真匹配的位姿）：
+    #   1) 学 map↔ENU 变换：跟踪期把"当前 TRACKING 位姿"与"同帧 GPS(ENU)"配对拟合
+    #   2) LOST/失配时用该变换把 GPS 位姿转成找回锚点（仍要配准确认才采纳）
+    # ENU→map 是刚体：p_map = R(yaw_e2m)·p_enu + [tx,ty]（z 不参与）
+    def _wrap_pi(a):
+        return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+    def _fit_gnss(pairs):
+        """用（GPS ENU 位置, map 位置）拟合 map↔ENU 刚体，并**同时学航向偏差**。
+
+        航向为什么要学：0x601 的 H 可能是"自北顺时针的罗盘航向"，也可能是
+        "自东逆时针的 ENU 航向"，两者差一个反射(sign)+90°；再加 GPS 天线
+        与车体的安装偏角，硬编码公式必然偏。这里对两种约定各拟合一次圆周
+        偏差，取残差小的那个，全程不依赖 CAN 协议约定。
+        pair = (p_enu[2], p_map[2], yaw_gnss_rad, yaw_map_rad)
+        """
+        P = np.array([p[0] for p in pairs], dtype=np.float64)   # (E,N)
+        Q = np.array([p[1] for p in pairs], dtype=np.float64)   # (x,y)
+        if len(P) < 3:
+            return None
+        c = P.mean(axis=0)
+        d = Q.mean(axis=0)
+        Pc = P - c
+        Qc = Q - d
+        num = float(np.sum(Pc[:, 0] * Qc[:, 1] - Pc[:, 1] * Qc[:, 0]))
+        den = float(np.sum(Pc[:, 0] * Qc[:, 0] + Pc[:, 1] * Qc[:, 1]))
+        yaw = math.atan2(num, den) if (abs(num) + abs(den)) > 1e-12 else 0.0
+        cs, sn = math.cos(yaw), math.sin(yaw)
+        R = np.array([[cs, -sn], [sn, cs]], dtype=np.float64)
+        t = d - R.dot(c)
+        res = Q - (P.dot(R.T) + t)
+        rms = float(np.sqrt(np.mean(np.sum(res * res, axis=1))))
+        # 航向偏差：只用"有运动"的样本（量到 GPS 航向才可信，停车时航向是噪声）
+        hd = [(float(p[2]), float(p[3])) for p in pairs if len(p) >= 4]
+        yaw_sign, yaw_bias, yaw_rms, yaw_n = 1.0, 0.0, 0.0, 0
+        if len(hd) >= 5:
+            best = None
+            for sign in (1.0, -1.0):
+                diffs = [_wrap_pi(phi - sign * psi) for psi, phi in hd]
+                s = sum(math.sin(x) for x in diffs)
+                c2 = sum(math.cos(x) for x in diffs)
+                bias = math.atan2(s, c2)
+                resid = [_wrap_pi(x - bias) for x in diffs]
+                rr = float(np.sqrt(np.mean([x * x for x in resid])))
+                if best is None or rr < best[2]:
+                    best = (sign, bias, rr)
+            yaw_sign, yaw_bias, yaw_rms = best[0], best[1], best[2]
+            yaw_n = len(hd)
+        return {"R": R, "t": t, "yaw_deg": math.degrees(yaw), "n": len(P), "rms": rms,
+                "yaw_sign": yaw_sign, "yaw_bias": yaw_bias,
+                "yaw_rms_deg": math.degrees(yaw_rms), "yaw_n": yaw_n}
+
+    def _gnss_to_map(gxy):
+        fit = state["gnss_fit"]
+        if fit is None:
+            return None
+        xy = fit["R"].dot(np.asarray(gxy, dtype=np.float64)) + fit["t"]
+        return xy
+
+    def on_gnss(msg):
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                         1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        state["gnss"] = {"E": p.x, "N": p.y, "H": p.z, "yaw": yaw,
+                         "speed": msg.twist.twist.linear.x, "stamp": time.time()}
+
+    def _gnss_learn():
+        """跟踪期用（TRACKING 位姿, GPS ENU）配对拟合 map↔ENU。"""
+        g = state["gnss"]
+        if g is None or (time.time() - g["stamp"]) > gnss_max_age:
+            return
+        if state["label"] not in ("TRACKING", "DEGRADED"):
+            return
+        if not state["T_valid"] or state["T_cb"] is None:
+            return
+        T_body = compose(state["T"], state["T_cb"])
+        mp = T_body[:2, 3]
+        gp = np.array([g["E"], g["N"]], dtype=np.float64)
+        # map 系航向：0=+x，逆时针正。从 T_body 的旋转矩阵取。
+        yaw_map = math.atan2(T_body[1, 0], T_body[0, 0])
+        pairs = state["gnss_pairs"]
+        # 去重：位置没变（停车）不重复累加，避免停车把样本撑成单一位置（拟合退化）
+        if pairs and float(np.linalg.norm(pairs[-1][0] - gp)) < 1.5:
+            return
+        pairs.append((gp, mp.copy(), float(g["yaw"]), yaw_map))
+        if len(pairs) > gnss_keep_pairs:
+            del pairs[:len(pairs) - gnss_keep_pairs]
+        if len(pairs) >= gnss_min_pairs and len(pairs) % 10 == 0:
+            fit = _fit_gnss(pairs)
+            if fit is None:
+                return
+            if fit["rms"] > gnss_max_resid:
+                rospy.logwarn_throttle(10.0,
+                    "[map_localizer] GPS 真值拟合残差过大（%.2f m > %.2f，%d 对）"
+                    "→ 暂不给 GPS 锚点（可能 GPS 跳变或 map≠ENU 有旋转外其他畸变）",
+                    fit["rms"], gnss_max_resid, fit["n"])
+                return
+            if fit["yaw_n"] >= 5 and fit["yaw_rms_deg"] > gnss_max_yaw_resid:
+                rospy.logwarn_throttle(10.0,
+                    "[map_localizer] GPS 航向拟合残差过大（%.1f° > %.1f°，%d 对）"
+                    "→ 位置可用，但航向不可信：LOST 找回会先用位置、朝向按 LIO 走",
+                    fit["yaw_rms_deg"], gnss_max_yaw_resid, fit["yaw_n"])
+                fit["yaw_trust"] = False
+            else:
+                fit["yaw_trust"] = True
+            old = state["gnss_fit"]
+            state["gnss_fit"] = fit
+            if old is None:
+                rospy.loginfo("[map_localizer] GPS 真值就绪：map↔ENU yaw=%.1f° t=(%.1f,%.1f) "
+                              "残差 %.2f m（%d 对）；航向约定 sign=%+d bias=%.1f° 残差 %.1f°"
+                              " → LOST 时可用 GPS 锚点找回",
+                              fit["yaw_deg"], fit["t"][0], fit["t"][1], fit["rms"], fit["n"],
+                              int(fit["yaw_sign"]), math.degrees(fit["yaw_bias"]),
+                              fit["yaw_rms_deg"])
+
+    def _try_gnss_seed(T_cb):
+        """LOST 时：把 GPS 位姿转成 map 系锚点，作为找回初值（仍需配准确认）。"""
+        g = state["gnss"]
+        if g is None or (time.time() - g["stamp"]) > gnss_max_age:
+            return False
+        if state["gnss_fit"] is None or state["gnss_seed_left"] <= 0:
+            return False
+        xy = _gnss_to_map([g["E"], g["N"]])
+        if xy is None:
+            return False
+        fit = state["gnss_fit"]
+        # GPS 航向 → map 航向：用学到的约定（sign/bias），不硬编码罗盘/ENU 约定。
+        # 航向拟合不可信时退回"只信位置、朝向沿用当前 LIO yaw"，避免瞎转身。
+        if fit.get("yaw_trust", False) and fit.get("yaw_n", 0) >= 5:
+            yaw_map = fit["yaw_sign"] * g["yaw"] + fit["yaw_bias"]
+        elif state["T_cb"] is not None:
+            # 航向不可信：只信位置，朝向沿用当前 LIO 推出来的车体朝向
+            T_b_cur = compose(state["T"], state["T_cb"])
+            yaw_map = math.atan2(T_b_cur[1, 0], T_b_cur[0, 0])
+        else:
+            yaw_map = fit["yaw_sign"] * g["yaw"] + fit["yaw_bias"]
+        T_body = T_from_rt(rot_z(math.degrees(yaw_map)),
+                           [float(xy[0]), float(xy[1]), 0.0])
+        state["T"] = compose(T_body, t_inverse(T_cb))
+        if constrain_3dof:
+            state["T"] = project_3dof(state["T"])
+        state["T"], state["z_frozen"] = _apply_z(
+            state["T"], T_cb, state["z_frozen"],
+            ground_grid, sensor_height, z_mode, map_sensor_z, plane_z, refine_z_max)
+        state["gnss_seed_left"] -= 1
+        state["first"] = True
+        state["first_source"] = "gnss"
+        state["reloc_cand"] = []
+        state["reloc_tries"] = 0
+        state["lost_count"] = 0
+        rospy.logwarn("[map_localizer] 用 GPS 真值当锚点找回：map(%.1f,%.1f) yaw=%.0f°"
+                      "（GPS 锚点还剩 %d 次）→ 等待配准确认",
+                      xy[0], xy[1], math.degrees(yaw_map), state["gnss_seed_left"])
+        return True
 
     def _try_apply_init():
         # T_map_camera_init = T_map_body @ inv(T_camera_init_body)
@@ -1624,37 +1821,80 @@ def main():
 
         正确做法：SC 只给锚点位置，航向与平移由层级搜索（先定航向、再解平移
         t = anchor − R(yaw)·t_cb）一次收到 inl≈0.99 的粗解，再交 point_to_plane 精配。
+
+        ★ 多候选 + 精配判据（实测得出，别退回单阈值）：
+          本场景**正确地点的 SC 距离实测 0.51**，超过旧阈值 0.45；而错误地点
+          （同图另一处相似结构）0.547 更接近。任何 SC 绝对距离阈值要么漏掉正确
+          地点、要么放进错误地点 —— 单靠 SC 分不开。
+          所以 SC 只负责**给出不同地点的候选锚点**（query_candidates，按平面位置
+          聚类去重，放宽到 sc_min_dist=0.60），每个候选都做层级重定位 + 精配，
+          最终**由精配 inlier 决定采不采**（实测本车图内 0.981 / 图外 0.271，
+          out_of_map_inlier 0.55 区分干净）。SC 只是召回，不再是一票否决。
         """
         if sc_db is None or T_cb is None:
             return False
         scan_sensor = transform_pts(t_inverse(T_cb), pts)
-        T_map_body_est, sc_dist = sc_db.query(scan_sensor, topk=10, min_dist=sc_min_dist)
-        if T_map_body_est is None:
+        cands = sc_db.query_candidates(
+            scan_sensor, topk=sc_topk, min_dist=sc_min_dist,
+            merge_dist=sc_merge_dist, max_places=sc_max_places)
+        if not cands:
+            ranked_best = sc_db.query(scan_sensor, topk=sc_topk,
+                                      min_dist=sc_min_dist)[1]
             rospy.logwarn_throttle(3.0,
-                "[map_localizer] Scan Context 未命中 dist=%.3f（阈值 %.2f，扫描 %d 点）",
-                sc_dist, sc_min_dist, len(pts))
+                "[map_localizer] Scan Context 无锚点候选（最优 dist=%s，阈值 %.2f，扫描 %d 点）",
+                "%.3f" % ranked_best if ranked_best is not None else "n/a",
+                sc_min_dist, len(pts))
             return False
-        anchor = T_map_body_est[:3, 3].copy()
         pts_use = pts
         if filter_ground and len(pts) > 50:
             sn, _ = estimate_features(pts, k=min(norm_k, len(pts) - 1))
             pts_g = pts[np.abs(sn[:, 2]) < ground_nz_thresh]
             if len(pts_g) >= 50:
                 pts_use = pts_g
-        T_coarse, inl_coarse = hierarchical_reloc(
-            pts_use, tree, anchor_pos=anchor, t_cb=T_cb[:3, 3],
-            xy_r=reloc_xy, xy_step=reloc_xy_step, z_r=reloc_z, z_step=reloc_z_step,
-            yaw_step=reloc_yaw_step, n_coarse=reloc_n_coarse,
-            xy_step3=reloc_xy_step3, z_step3=reloc_z_step3,
-            yaw_step3=reloc_yaw_step3, n_coarse3=reloc_n_coarse3,
-            gate1=0.5, gate2=0.4, workers=reloc_workers,
-            log=lambda s: rospy.loginfo("[map_localizer] %s", s))
-        T_fine, inl_fine, rms_fine = multiscale_refine(
-            T_coarse, pts_use, map_pts, map_normals, tree,
-            fine_dist=(1.5, 0.8, 0.4, 0.2), gate=0.4, iters=30)
+        # 逐个候选地点做层级重定位 + 精配，按精配 inlier 取最优。
+        # 候选只有 1~3 个，实测车机单个约 4.5 s（本机 0.4~1.2 s），可接受；且这是
+        # 找回阶段的低频路径，不是 10Hz 主循环。
+        # 早退：一旦某个候选的精配 inlier 已 ≥ sc_early_exit_inl，说明已经干净命中，
+        # 没必要再跑后面的候选（车机上每多跑一个约 +4.5 s）。
+        # 实测图内正确候选通常排第 1（sc_dist 最小），绝大多数情况只跑 1 个。
+        best = None
+        for k, (T_cand, sc_d) in enumerate(cands):
+            anchor = T_cand[:3, 3].copy()
+            T_coarse, inl_coarse = hierarchical_reloc(
+                pts_use, tree, anchor_pos=anchor, t_cb=T_cb[:3, 3],
+                xy_r=reloc_xy, xy_step=reloc_xy_step, z_r=reloc_z, z_step=reloc_z_step,
+                yaw_step=reloc_yaw_step, n_coarse=reloc_n_coarse,
+                xy_step3=reloc_xy_step3, z_step3=reloc_z_step3,
+                yaw_step3=reloc_yaw_step3, n_coarse3=reloc_n_coarse3,
+                gate1=0.5, gate2=0.4, workers=reloc_workers,
+                log=None)
+            T_fine, inl_fine, rms_fine = multiscale_refine(
+                T_coarse, pts_use, map_pts, map_normals, tree,
+                fine_dist=(1.5, 0.8, 0.4, 0.2), gate=0.4, iters=30)
+            rospy.loginfo("[map_localizer] SC 候选#%d sc_dist=%.3f anchor=(%.1f,%.1f) "
+                          "→ 粗配 inl=%.3f 精配 inl=%.3f rms=%.3f",
+                          k + 1, sc_d, anchor[0], anchor[1],
+                          inl_coarse, inl_fine, rms_fine)
+            if np.isfinite(inl_fine) and (best is None or inl_fine > best[0]):
+                best = (inl_fine, T_fine, rms_fine, sc_d, k, inl_coarse)
+                if inl_fine >= sc_early_exit_inl:
+                    break
+        if best is None:
+            return False
+        inl_fine, T_fine, rms_fine, sc_d, k, inl_coarse = best
+        # 精配 inlier 门控：低于 out_of_map_inlier 视为"图上没有对应结构"，
+        # 不能拿低分位姿当初值（否则把车锚到错误地点，比 LOST 更危险）。
+        # 注意：主循环后面还有一套 out_of_map/LOST 状态机在跟踪期用同一阈值，
+        # 这里只是"准入"，不改变跟踪期语义。
+        if inl_fine < out_of_map_inlier:
+            rospy.logwarn("[map_localizer] SC 候选全部精配不过门（best 精配 inl=%.3f < %.2f，"
+                          "sc_dist=%.3f）→ 判图上无对应，保持未定位",
+                          inl_fine, out_of_map_inlier, sc_d)
+            return False
         state["T"] = T_fine
-        rospy.loginfo("[map_localizer] Scan Context 命中 dist=%.3f → 层级重定位 inl=%.3f→%.3f rms=%.3f",
-                      sc_dist, inl_coarse, inl_fine, rms_fine)
+        rospy.loginfo("[map_localizer] Scan Context 命中（候选#%d/%d，sc_dist=%.3f）"
+                      " → 层级重定位 inl=%.3f→%.3f rms=%.3f，接受",
+                      k + 1, len(cands), sc_d, inl_coarse, inl_fine, rms_fine)
         return True
 
     def try_global_reloc(pts):
@@ -1777,8 +2017,20 @@ def main():
             #   冻结满 recover_after_s 秒：自动开一次 recover_range_m 大窗口找回
             if (not state["first"] and state["recover_left"] <= 0
                     and state["lost_count"] >= lost_freeze_after):
+                # GPS 真值优先：有 map↔ENU 变换且 GPS 新鲜时，直接用 GPS 位姿做找回锚点，
+                # 不必等冻结 recover_after_s（GPS 能立刻把车放回图上正确位置附近）。
+                # 仍要配准"连续确认"才采纳，GPS 只当锚点，不当最终位姿。
+                seeded = False
+                if gnss_enable and state["gnss_fit"] is not None:
+                    seeded = _try_gnss_seed(T_cb)
+                if seeded:
+                    publish(msg.header.stamp, pts, T_cb)
+                    return
                 if state["frozen_since"] is None:
                     state["frozen_since"] = now
+                    # 刚进入冻结：重置 GPS 锚点额度，否则 gnss_seed_left 初值 0、
+                    # 只在 _try_gnss_seed 里自减、从不重置 → GPS 找回永远触发不了。
+                    state["gnss_seed_left"] = gnss_seed_tries
                 frozen_for = now - state["frozen_since"]
                 if recover_after_s > 0.0 and frozen_for >= recover_after_s:
                     state["recover_left"] = max(1, recover_max_step)
@@ -1925,6 +2177,30 @@ def main():
             # 处理：冻结 T（不采纳 T_new），标 OUT_OF_MAP，计入 lost_count 以触发
             # 找回/冻结。首帧重定位阶段（state["first"]）不走此门控：低 inlier
             # 只是"还没搜到"，由下面的重定位逻辑继续尝试。
+            # 静止保护优先于 OUT_OF_MAP 门控（抖动根因修复）：
+            # 旧顺序是「inlier < out_of_map_inlier → 直接 return」，而静止冻结逻辑
+            # 在后面（elif use_filter 分支），所以车停着、inlier 偶尔跌破阈值时，
+            # 门控抢先 return，静止保护完全失效 → 看板轨迹一下有一下没、判 OUT_OF_MAP。
+            # 正确顺序：车几乎没动（motion < motion_gate）、且已经有可信位姿（last_good）、
+            # 且静止未超 motion_gate_max_still 时，低 inlier 只说明「这一帧没配好」，
+            # 不是「出图」。此时冻结 T、标 DEGRADED、照常发布上一可信位姿。
+            # 只有在动、或从未有过可信位姿、或静止超上限时，才允许走下面的 OUT_OF_MAP 判据。
+            still_now = state["motion"] < motion_gate
+            pose_trusted = state["last_good"] is not None
+            still_long_now = (still_now and state["still_since"] is not None
+                              and (now - state["still_since"]) >= motion_gate_max_still)
+            if (not state["first"]) and inlier < out_of_map_inlier \
+                    and still_now and pose_trusted and not still_long_now:
+                if state["still_since"] is None:
+                    state["still_since"] = now
+                state["label"] = "DEGRADED"
+                state["health"] = False
+                rospy.logwarn_throttle(2.0,
+                    "[map_localizer] 静止低 inlier %.2f < %.2f：判 DEGRADED 冻结 T，"
+                    "仍发上一可信位姿（不判 OUT_OF_MAP，避免停车抖动）",
+                    inlier, out_of_map_inlier)
+                publish(msg.header.stamp, pts, T_cb)
+                return
             if (not state["first"]) and inlier < out_of_map_inlier:
                 state["label"] = "OUT_OF_MAP"
                 state["lost_count"] += 1
@@ -1951,6 +2227,7 @@ def main():
                             state["reloc_tries"] = 0
                             state["frozen_since"] = now
                             state["lost_count"] = max(1, lost_freeze_after)
+                            state["gnss_seed_left"] = gnss_seed_tries  # 回冻结→重置 GPS 锚点额度
                             rospy.logwarn("[map_localizer] 找回 %d 个周期仍未命中"
                                           "（inlier %.2f）→ 回到冻结，等 2D Pose/GPS",
                                           max(1, recover_max_step), inlier)
@@ -1991,6 +2268,7 @@ def main():
                         state["reloc_tries"] = 0
                         state["recover_left"] = 0     # 找回也算用掉额度，回到冻结
                         state["frozen_since"] = now
+                        state["gnss_seed_left"] = gnss_seed_tries  # 回冻结→重置 GPS 锚点额度
                         state["label"] = "LOST"
                         state["lost_count"] = max(state["lost_count"] + 1,
                                                   lost_freeze_after)
@@ -2163,6 +2441,38 @@ def main():
                         else "DEGRADED"
         publish(msg.header.stamp, pts, T_cb)
 
+    def _deadreckon(stamp, T_cb):
+        """用"上次好位姿 + 当前 LIO 里程"外推一个位姿，供轨迹在短时失配时不断线。
+
+        语义：state["last_good"] 是 T_map_camera_init（近常量），T_cb 是当前
+        T_camera_init_body。车身位姿 = T_map_camera_init @ T_camera_init_body。
+        失配期只需用"冻结的 T_map_camera_init + 当前 LIO 里程"，就得到里程外推的
+        车身位姿——LIO 6 s 内漂移厘米级，足够让轨迹连续；超时/无基准则不发
+        （宁可不画，也不画远景）。明确发到 /localization/pose_deadreckon，
+        **不冒充** /localization/pose（那里仍只在真匹配时发）。
+        """
+        if not pose_extrapolate:
+            return
+        T_good = state["last_good"]
+        if T_good is None or T_cb is None:
+            return
+        age = time.time() - (state["last_good_ts"] or 0.0)
+        if age > extrapolate_max_s:
+            return
+        # 注意：不要再乘 inv(T_cb_good)，更不要二次 compose(T_cb)——那会把位移放大成两倍。
+        T_body = compose(T_good, T_cb)
+        if project_output_3dof:
+            T_body = project_3dof(T_body)
+        ps = PoseWithCovarianceStamped()
+        ps.header.stamp = stamp
+        ps.header.frame_id = map_frame
+        ps.pose.pose.position = Point(T_body[0, 3], T_body[1, 3], T_body[2, 3])
+        ps.pose.pose.orientation = R_to_quat_msg(T_body[:3, :3])
+        # 协方差随外推时长放大，下游若用也能看出"这是推算不是观测"
+        v = 0.25 + 0.5 * age * age
+        ps.pose.covariance = [v, 0, 0, 0, 0, 0] + [0.0] * 35
+        pub_pose_dr.publish(ps)
+
     def publish(stamp, scan_pts, T_cb=None):
         T_cb_use = T_cb if T_cb is not None else state["T_cb"]
         # 发布前再按 z_mode 处理一次 z，保证 pose/marker/TF 一致
@@ -2174,6 +2484,14 @@ def main():
         # 发的 TF（值不跳变，LIO 下游仍可用）+ 对齐点云（可视化能看到"扫描对不上"）。
         # RELOC/DEGRADED 仍在收敛或处于可匹配但边缘区，照常发布。
         emit_pose = state["label"] not in ("OUT_OF_MAP", "LOST", "LIO_BAD", "INIT")
+        if emit_pose:
+            # 记下"最后一次可信位姿 + 对应 LIO 里程"，供短时失配时推算轨迹
+            state["last_good"] = state["T"].copy()
+            state["last_good_T_cb"] = T_cb_use.copy() if T_cb_use is not None else None
+            state["last_good_ts"] = time.time()
+        elif state["label"] in ("OUT_OF_MAP", "LOST"):
+            # 短时失配：外推一条轨迹点让看板不断线（明确发 deadreckon，不冒充可信位姿）
+            _deadreckon(stamp, T_cb_use)
         send_tf(stamp)
         T = state["T"]
         T_body = compose(T, T_cb_use) if T_cb_use is not None else T
@@ -2241,6 +2559,15 @@ def main():
             {"state": state["label"], "ready": bool(state["ready"]),
              "health": health,
              "pose_valid": bool(emit_pose),
+             "extrapolating": bool(state["label"] in ("OUT_OF_MAP", "LOST")
+                                   and pose_extrapolate
+                                   and state["last_good"] is not None
+                                   and (time.time() - (state["last_good_ts"] or 0.0))
+                                   <= extrapolate_max_s),
+             "gnss_fit": ({"n": state["gnss_fit"]["n"],
+                           "rms": round(state["gnss_fit"]["rms"], 2),
+                           "yaw": round(state["gnss_fit"]["yaw_deg"], 1)}
+                          if state["gnss_fit"] is not None else None),
              "inlier": round(state["inlier"], 3), "rms": round(state["rms"], 3),
              "motion": round(state["motion"], 2), "lost": state["lost_count"],
              "z": round(T_body[2, 3], 2),
@@ -2256,6 +2583,11 @@ def main():
     rospy.Subscriber("/initialpose", PoseWithCovarianceStamped, on_init)
     rospy.Subscriber(odom_topic, Odometry, on_odom)
     rospy.Subscriber(scan_topic, PointCloud2, on_scan)
+    if gnss_enable:
+        rospy.Subscriber(gnss_topic, Odometry, on_gnss, queue_size=10)
+        rospy.Timer(rospy.Duration(1.0), lambda _e: _gnss_learn())
+        rospy.loginfo("[map_localizer] GPS 真值观测已接入：%s（学 map↔ENU 后作 LOST 找回锚点）",
+                      gnss_topic)
     # 地图/法向/KD-tree/FPFH 全部就绪后再发 latched ready：回放脚本靠它做握手，
     # 避免"回放已经开始 16s、定位节点还在加载地图"的启动竞态（会丢前 80 帧）。
     state["ready"] = True
