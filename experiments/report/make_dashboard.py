@@ -50,6 +50,8 @@ VER  = L("experiments/a5/a5_verify.json")
 WT   = L("experiments/a5/a5_win_track.json")
 WR   = L("experiments/a5/a5_win_reloc.json")
 WC   = L("experiments/a5/a5_win_recover.json")
+RC   = L("experiments/a1/a1_reloc_transstep.json")
+RY2  = L("experiments/a1/a1_reloc_yaw2stage.json")
 A2   = L("experiments/a2/a2_roc.json")
 SW   = L("experiments/a5/a5_step_sweep.json")
 
@@ -750,7 +752,7 @@ A('<div class="card"><table>')
 A('<tr><th>窗口</th><th class="num">范围 / 步长</th><th class="num">1 m 偏移</th>'
   '<th class="num">2 m 偏移</th><th class="num">2 m + 5°</th><th>用途</th></tr>')
 WINMETA = [("跟踪 track", WT, "±1 m / 0.5 m", "每帧"),
-           ("重定位 reloc", WR, "±5 m / 0.5 m", "首帧/手动"),
+           ("重定位 reloc", WR, "±5 m / 0.5→1.0 m", "首帧/手动"),
            ("找回 recover", WC, "±12 m / 1.0 m", "冻结 8 s 后")]
 for nm, d, rng, use in WINMETA:
     o = d.get("1.0_0", {}); p = d.get("2.0_0", {}); q = d.get("2.0_5", {})
@@ -767,6 +769,42 @@ A('<div class="note">track 窗口在 2 m 偏移下失败 50–75% <b>不是 bug<
   '超范围失败是设计。真正的问题在 recover 窗口：1 m 偏移就 44% 失败，'
   '因为级 1 步长被抬到 4 m。已把 <code>recover_step</code> 默认从 1.5 降到 1.0，'
   '实测 25% → 6%（代价 27 → 41 ms，低频事件可接受）。</div>')
+
+# ---- reloc 窗口的平移步长标定（A1-e2 / A1-e3） ----
+A('<h4>reloc 窗口：为什么步长从 1.5 改到 1.0（A1-e2，90 干净帧，d=2 m，dyaw≡0）</h4>')
+if RC:
+    A('<table><tr><th>平移步长</th><th class="num">半步长</th><th class="num">失败率</th>'
+      '<th class="num">耗时</th><th class="num">P(盆地&lt;半步长) 上界</th></tr>')
+    _BND = {1.5: 47.0, 1.0: 29.3, 0.5: 18.8}
+    for k, v in RC["summary"].items():
+        ts = v["trans_step"]
+        col = "#4ade80" if v["fail"] <= 0.10 else ("#fbbf24" if v["fail"] <= 0.35 else "#f87171")
+        tag = " <b>(部署)</b>" if ts == 1.0 else (" <span class='dim'>(旧值)</span>" if ts == 1.5 else "")
+        A(f'<tr><td>{ts:g} m{tag}</td><td class="num">{v["half_step"]:g}</td>'
+          f'<td class="num" style="color:{col}">{v["fail"]*100:.0f}%'
+          f' <span class="dim">[{v["ci"][0]*100:.0f}–{v["ci"][1]*100:.0f}]</span></td>'
+          f'<td class="num">{v["t_ms"]:.0f} ms</td>'
+          f'<td class="num dim">{_BND.get(ts, float("nan")):.0f}%</td></tr>')
+    A('</table>')
+    A('<div class="note">最后一行是<b>可算的上界</b>：半步长超过该帧的平移盆地就必然失败。'
+      '用 <code>a4_robust.json</code> 的 574 帧 min(ρ_along, ρ_lat) 算，'
+      '实测失败率都落在上界之下且排序一致——说明「半步长 ≤ 盆地」不是事后拟合。</div>')
+
+A('<h4>reloc 窗口：yaw 用两级网格（A1-e3，同 90 帧，平移步长已固定 1.0）</h4>')
+if RY2:
+    A('<table><tr><th>策略</th><th class="num">失败率</th><th class="num">耗时</th><th>说明</th></tr>')
+    _NOTE = {"A_single_1.25": "单级细网格（3025 候选）",
+             "B_two_stage": "<b>两级：7.5° 定峰 → 1.25° 落盆</b>",
+             "C_single_2.5": "单级中等网格"}
+    for k, v in RY2["summary"].items():
+        col = "#4ade80" if v["fail"] <= 0.20 else "#fbbf24"
+        A(f'<tr><td>{k}</td><td class="num" style="color:{col}">{v["fail"]*100:.0f}%'
+          f' <span class="dim">[{v["ci"][0]*100:.0f}–{v["ci"][1]*100:.0f}]</span></td>'
+          f'<td class="num">{v["t_ms"]:.0f} ms</td>'
+          f'<td class="dim">{_NOTE.get(k, "")}</td></tr>')
+    A('</table>')
+    A('<div class="note">两级拿到与单级细网格<b>相同</b>的失败率，耗时只有 45%——'
+      '粗级只负责把峰定到 ±5° 内，细级只在那片里落盆，候选数 3025 → 405。已上线。</div>')
 
 # ---------- 消融 ----------
 A(f'<h2>7 · 消融（n={ABL["nsample"]}，{ABL["nframe"]} 帧全速域，按帧聚类 bootstrap）</h2>')

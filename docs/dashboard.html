@@ -170,10 +170,24 @@ a { color:#58a6ff; }
 <div class="card"><table>
 <tr><th>窗口</th><th class="num">范围 / 步长</th><th class="num">1 m 偏移</th><th class="num">2 m 偏移</th><th class="num">2 m + 5°</th><th>用途</th></tr>
 <tr><td>跟踪 track</td><td class="num dim">±1 m / 0.5 m</td><td class="num" style="color:#4ade80">6%</td><td class="num" style="color:#f87171">44%</td><td class="num" style="color:#fbbf24">25%</td><td class="dim">每帧</td></tr>
-<tr><td>重定位 reloc</td><td class="num dim">±5 m / 0.5 m</td><td class="num" style="color:#4ade80">12%</td><td class="num" style="color:#fbbf24">25%</td><td class="num" style="color:#fbbf24">25%</td><td class="dim">首帧/手动</td></tr>
+<tr><td>重定位 reloc</td><td class="num dim">±5 m / 0.5→1.0 m</td><td class="num" style="color:#4ade80">12%</td><td class="num" style="color:#fbbf24">25%</td><td class="num" style="color:#fbbf24">25%</td><td class="dim">首帧/手动</td></tr>
 <tr><td>找回 recover</td><td class="num dim">±12 m / 1.0 m</td><td class="num" style="color:#f87171">44%</td><td class="num" style="color:#f87171">56%</td><td class="num" style="color:#f87171">44%</td><td class="dim">冻结 8 s 后</td></tr>
 </table></div>
 <div class="note">track 窗口在 2 m 偏移下失败 50–75% <b>不是 bug</b>：±1 m 的窗口本来就只负责小误差，超范围失败是设计。真正的问题在 recover 窗口：1 m 偏移就 44% 失败，因为级 1 步长被抬到 4 m。已把 <code>recover_step</code> 默认从 1.5 降到 1.0，实测 25% → 6%（代价 27 → 41 ms，低频事件可接受）。</div>
+<h4>reloc 窗口：为什么步长从 1.5 改到 1.0（A1-e2，90 干净帧，d=2 m，dyaw≡0）</h4>
+<table><tr><th>平移步长</th><th class="num">半步长</th><th class="num">失败率</th><th class="num">耗时</th><th class="num">P(盆地&lt;半步长) 上界</th></tr>
+<tr><td>1.5 m <span class='dim'>(旧值)</span></td><td class="num">0.75</td><td class="num" style="color:#fbbf24">29% <span class="dim">[20–38]</span></td><td class="num">210 ms</td><td class="num dim">47%</td></tr>
+<tr><td>1 m <b>(部署)</b></td><td class="num">0.5</td><td class="num" style="color:#4ade80">8% <span class="dim">[2–13]</span></td><td class="num">252 ms</td><td class="num dim">29%</td></tr>
+<tr><td>0.5 m</td><td class="num">0.25</td><td class="num" style="color:#4ade80">6% <span class="dim">[1–10]</span></td><td class="num">632 ms</td><td class="num dim">19%</td></tr>
+</table>
+<div class="note">最后一行是<b>可算的上界</b>：半步长超过该帧的平移盆地就必然失败。用 <code>a4_robust.json</code> 的 574 帧 min(ρ_along, ρ_lat) 算，实测失败率都落在上界之下且排序一致——说明「半步长 ≤ 盆地」不是事后拟合。</div>
+<h4>reloc 窗口：yaw 用两级网格（A1-e3，同 90 帧，平移步长已固定 1.0）</h4>
+<table><tr><th>策略</th><th class="num">失败率</th><th class="num">耗时</th><th>说明</th></tr>
+<tr><td>A_single_1.25</td><td class="num" style="color:#4ade80">17% <span class="dim">[14–20]</span></td><td class="num">255 ms</td><td class="dim">单级细网格（3025 候选）</td></tr>
+<tr><td>B_two_stage</td><td class="num" style="color:#4ade80">17% <span class="dim">[14–21]</span></td><td class="num">114 ms</td><td class="dim"><b>两级：7.5° 定峰 → 1.25° 落盆</b></td></tr>
+<tr><td>C_single_2.5</td><td class="num" style="color:#fbbf24">23% <span class="dim">[19–27]</span></td><td class="num">176 ms</td><td class="dim">单级中等网格</td></tr>
+</table>
+<div class="note">两级拿到与单级细网格<b>相同</b>的失败率，耗时只有 45%——粗级只负责把峰定到 ±5° 内，细级只在那片里落盆，候选数 3025 → 405。已上线。</div>
 <h2>7 · 消融（n=100，20 帧全速域，按帧聚类 bootstrap）</h2>
 <div class="grid2">
 <div class="card" style="margin:0"><h3 style="margin-top:0">部件消融（重跑，复用线上 correlative_align）</h3>

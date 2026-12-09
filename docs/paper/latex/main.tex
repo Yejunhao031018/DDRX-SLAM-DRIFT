@@ -37,7 +37,7 @@
             \usecounter{enumiv}%
             \let\p@enumiv\@empty
             \renewcommand\theenumiv{\@arabic\c@enumiv}}%
-      \footnotesize
+      \scriptsize
       \sloppy
       \clubpenalty4000
       \@clubpenalty \clubpenalty
@@ -82,8 +82,9 @@ nearest-neighbour query---no gradient descent, hence no wrong minimum---and one
 point-to-plane refinement restores metric accuracy. On $69$ clean frames this
 holds the large-offset failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m against
 $16$--$100\%$ for single-start ICP, at $\sim64$\,ms/frame, flat in offset. The
-binding constraint is the \emph{yaw search step}, not the range; the rule is at
-most half the refinement's yaw basin. A \emph{two-signal acceptance test}
+binding constraint is grid \emph{quantisation}, not the search range; each
+grid's half-step must fit inside the refinement basin of its own dimension. A
+\emph{two-signal acceptance test}
 (inlier ratio and refinement RMS) turns silent mis-registration into detectable
 rejection ($82\%$ accepted, $1.0\%$ false accepts). The method is speed-bounded
 ($0\%$ failure below $4$\,m/s, $\sim30\%$ above), and its vertical axis is a
@@ -168,13 +169,14 @@ coarse translation--yaw grid in \emph{one} vectorised nearest-neighbour query,
 then run a single point-to-plane refinement. This holds the large-offset
 failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m at $\sim 64$\,ms/frame.
 
-\item \textbf{The yaw-step rule for attitude recovery.} We identify the yaw
-search \emph{step}, not the search range, as the binding constraint, and give
-the operating rule ``step $\le$ half the refinement yaw basin''. On
-a dense $2738$-frame sweep, halving the deployed $2.5^\circ$ step to
-$1.25^\circ$ drops attitude-induced failure from $40\%$ to $12\%$ at no
-measurable time cost; refining further gains nothing. This is the difference
-between claiming attitude robustness and measuring it.
+\item \textbf{A half-step rule on both grids.} The constraint is grid
+quantisation, not range: a step's \emph{half}-step must fit inside the
+refinement basin \emph{of its own dimension} ($\sim0.7^\circ$ in yaw,
+$0.85$\,m median in translation). Halving the $2.5^\circ$ yaw step drops
+attitude-induced failure from $40\%$ to $12\%$ at no time cost. But in a wide
+recovery window the same rule inverts the diagnosis: with \emph{zero} yaw error
+the window still fails $19\%$ and refining yaw makes it worse---the $1.5$\,m
+translation step is at fault, and $1.0$\,m cuts failure from $29\%$ to $8\%$.
 
 \item \textbf{An acceptance test that makes failure detectable.} A pose is
 accepted only when both the inlier ratio and the RMS residual pass; at
@@ -191,7 +193,7 @@ configuration choice with a large, quantified effect.
 \S\ref{sec:setup} gives setup and protocol, including the three measurements
 that falsify the latency framing; \S\ref{sec:why} shows why the basin cannot be
 tabulated but can be probed in frame; \S\ref{sec:method} the recovery method
-and the yaw-step rule; \S\ref{sec:accept} the acceptance test; \S\ref{sec:z}
+and the half-step rule; \S\ref{sec:accept} the acceptance test; \S\ref{sec:z}
 the vertical-axis finding; \S\ref{sec:abl} ablation, timing and limits;
 \S\ref{sec:rel} related work; \S\ref{sec:limits} limitations;
 \S\ref{sec:concl} conclusion.
@@ -422,7 +424,7 @@ method.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\columnwidth]{fig_method/fig2_basin.png}
+\includegraphics[width=0.84\columnwidth]{fig_method/fig2_basin.png}
 \caption{The convergence basin is a distribution. Empirical CDF of the
 per-frame $50\%$-recovery radius along-track (solid) and lateral (dashed),
 $574$ frames. The median is near $1$\,m, but the lower tail reaches $\sim
@@ -477,26 +479,29 @@ source of the final precision, not of the robustness.
 \textbf{A two-stage grid.} We use a coarse pass ($\pm 3$\,m, $h{=}1.0$, yaw
 $\pm 6^\circ/3^\circ$) followed by a fine pass ($\pm 1$\,m, $h{=}0.25$, yaw
 $\pm 3^\circ/1.5^\circ$) and then refinement. The coarse pass recovers
-out-of-basin starts; the fine pass removes the coarse grid residual before
-refinement. The experiments below use $3^\circ$ in the coarse pass, coarser
-than the operating point \S\ref{sec:yawstep} recommends; that section
-quantifies the cost ($40\%$ versus $12\%$ on a mid-node yaw offset), and the
-deployment configuration now uses $1.25^\circ$ for tracking.
+out-of-basin starts; the fine pass removes its residual before refinement. The
+passes obey different rules: a \emph{non-final} grid only needs to land inside
+the next stage's radius (the coarse $1.5^\circ$ half-step sits inside the fine
+pass's $\pm3^\circ$), whereas the \emph{final} grid must fit the basin itself
+($1.5^\circ$ marginally fails it, hence $1.25^\circ$ tracking).
 
-\subsection{The Yaw-Step Rule for Attitude Recovery}\label{sec:yawstep}
-The translation grid and the yaw grid are not interchangeable. A search can
-only localise the truth to within half a grid step; whatever residual remains
-must be absorbed by the refinement, whose yaw basin is only $\sim 0.7^\circ$
-(\S\ref{sec:yaw}). If the yaw step is coarse, the quantisation residual exceeds
-the basin and the search ``succeeds'' while the pose stays wrong. We isolate
-this on a dense sweep of $2738$ clean frames, fixing the offset at $d=0.5$\,m,
-$\Delta\text{yaw}=1.0^\circ$---exactly between two grid nodes, so the
-quantisation residual is maximal---with the range fixed at $\pm 5^\circ$ and
-only the step varied (Table~\ref{tab:yawstep}).
+\subsection{The Half-Step Rule on Both Grids}\label{sec:yawstep}
+A search can only localise the truth to within half a grid step, and whatever
+residual remains must be absorbed downstream. With another search stage, the
+rule is ``half-step $\le$ next stage's radius''; on the final grid before
+refinement, it is ``half-step $\le$ refinement basin''. Each dimension has its
+own basin---$\sim 0.7^\circ$ in yaw (\S\ref{sec:yaw}) and $0.85$\,m median in
+translation (smaller of the two horizontal radii, \S\ref{sec:why}). Violate
+the rule and the search ``succeeds'' while the pose stays wrong.
+
+\textbf{Yaw.} We isolate this on a dense sweep of $2738$ clean frames, fixing
+the offset at $d=0.5$\,m, $\Delta\text{yaw}=1.0^\circ$---exactly between two
+grid nodes, so the quantisation residual is maximal---with the range fixed at
+$\pm 5^\circ$ and only the step varied (Table~\ref{tab:yawstep}).
 
 \begin{table}[t]
 \centering
-\caption{Yaw search step is the binding constraint. Offset fixed at
+\caption{Yaw search step binds once the translation grid is fine. Offset fixed at
 $d=0.5$\,m, $\Delta\text{yaw}=1.0^\circ$ (mid-node), range $\pm 5^\circ$;
 $2738$ clean frames. Halving the step is nearly free in time; further
 refinement saturates.}
@@ -512,15 +517,41 @@ $0.625^\circ$ & 13\% (11--14) & 0.012 & 0.867 & $0.10^\circ$ & 70\,ms\\
 \end{tabular}
 \end{table}
 
-\noindent The failure rate falls by a factor of $3.3$ when the step is
-halved, then saturates: the plateau sits where the half-step
-($\approx 0.6^\circ$) matches the refinement basin ($\sim 0.7^\circ$), which
-is exactly the rule. Spearman(step, fail) $=+0.269$, $p=10^{-135}$. The yaw
-dimension is nearly free---the batched query is dominated by the translation
-grid, so doubling the yaw resolution leaves the time unchanged. This turns a
-claim we could have made falsely (``attitude is robust'') into an operating
-rule: \textbf{yaw step $\le$ half the refinement yaw basin}, applied in our
-deployment by moving the tracking step from $2.5^\circ$ to $1.25^\circ$.
+\noindent Failure falls $3.3\times$ when the step is halved, then saturates:
+the plateau sits where the half-step ($\approx 0.6^\circ$) first fits inside the
+basin ($\sim 0.7^\circ$). At $2.5^\circ$ the worst-case residual is
+$1.25^\circ$, nearly twice the basin, so refinement cannot absorb it; at
+$1.25^\circ$ and below it is inside the basin at every node, which is exactly
+the saturation. Spearman(step, fail) $=+0.269$, $p=10^{-135}$. In this
+narrow window yaw is nearly free: the batched query is dominated by the
+translation grid, so doubling yaw resolution leaves the time at $63$\,ms. That
+is a property of the window, not of yaw---in the wide window below, yaw
+resolution costs in proportion to the candidate count. What carries over is the
+rule, not the cost: \textbf{half-step $\le$ basin}, applied by moving the
+tracking step from $2.5^\circ$ to $1.25^\circ$.
+
+\textbf{Translation---and why the yaw-only story is wrong.} Table~\ref{tab:yawstep}
+invites the reading that yaw is \emph{the} bottleneck. We tested that in the
+wide recovery window ($\pm5$\,m, $\pm15^\circ$, translation step $1.5$\,m)
+with $d=2$\,m over $90$ clean frames, sweeping yaw at five non-nodal offsets.
+The negative control refutes it: with \emph{zero} yaw error the window already
+fails $19\%$, and \emph{refining} yaw to $1.25^\circ$ raises that to $29\%$---a
+denser grid offers more chances to pick a wrong but equally-scored peak. Fixing
+zero yaw error and sweeping translation isolates the cause: $1.5$\,m has a
+half-step of $0.75$\,m, exceeding the translation basin on $47\%$ of $574$
+probe frames ($29\%$ at $0.5$\,m)---an upper bound the measured $29/8/6\%$
+sits below.
+
+\noindent The sweep (median error $0.010$--$0.013$\,m, inlier $1.00$) gives
+$1.5/1.0/0.5$\,m $\rightarrow$ $29\%$ (CI $20$--$38$) / $8\%$ ($2$--$13$) /
+$6\%$ ($1$--$10$) failure at $210/252/632$\,ms. Cutting to $1.0$\,m removes
+$21$ points of failure for $42$\,ms; $0.5$\,m buys $2$ more points for
+$2.5\times$ the time, so we stop at $1.0$\,m. With the translation grid fixed, the yaw rule does hold
+here too ($7.5/3.75/2.5/1.25^\circ\to42/35/23/17\%$), but a single fine yaw grid
+costs $254$\,ms. A two-stage yaw grid---$7.5^\circ$ to locate the peak, then
+$1.25^\circ$ over a $\pm5^\circ$ neighbourhood---matches the single fine grid's
+$17\%$ at $114$\,ms, so that is what we deploy. Both changes are in the
+released configuration.
 
 
 \begin{figure}[t]
@@ -573,7 +604,7 @@ inlier gate alone therefore accepts a dangerous tail.
 \toprule
 rule & acc. & f.-acc. & miss & err p95\\
 \midrule
-$\inl\ge 0.90$ & 91.6\% & 10.4\% & 9 & 1.05\,m\\
+$\inl\ge 0.90$ & 91.6\% & 10.4\% & 1 & 0.91\,m\\
 $\rms\le 0.12$ & 82.1\% & 1.0\% & 9 & 0.112\,m\\
 $\inl\ge0.90$ \& $\rms\le0.12$ & \textbf{82.1\%} &
 \textbf{1.0\%} & \textbf{9} & \textbf{0.112\,m}\\
@@ -583,7 +614,8 @@ $\inl\ge0.90$ \& $\rms\le0.12$ & \textbf{82.1\%} &
 
 \textbf{Operating point (Table~\ref{tab:accept}).} The residual threshold is
 sharp because the underlying distributions nearly touch: successful frames
-have $\rms$ p99 $=0.1193$, failed frames median $0.131$. Moving the gate by
+have $\rms$ p99 $=0.1193$; failed frames median $0.166$ ($0.131$ within the
+confidently-wrong subset). Moving the gate by
 $0.005$\,m in either direction costs a factor of three in false-accept (up to
 $3.1\%$) or discards $94$ correct results. $\rms\le 0.12$ alone catches
 $\mathbf{101}$ of $\mathbf{110}$ confidently-wrong poses.
@@ -679,7 +711,7 @@ so we report it separately rather than fold it into the method's accuracy.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\columnwidth]{fig_method/fig5_z_col.png}
+\includegraphics[width=0.86\columnwidth]{fig_method/fig5_z_col.png}
 \caption{The vertical axis is a map convention. (a) End-to-end bad-frame rate
 over $92$ frames: oracle $7\%$, \texttt{refine} $9\%$, \texttt{anchor} $22\%$,
 \texttt{plane} $91\%$. (b) Closed-loop LOST frames over $2769$ frames:
@@ -754,8 +786,9 @@ consistent with the kernel-width coupling below.
 $\mathbf{64}$\,\textbf{ms/frame}, $64\%$ of a $100$\,ms ($10$\,Hz) budget, and
 independent of offset magnitude. The dominant cost is the refinement, which is
 a fixed cost of doing metric registration at all; the search adds $\sim15$\,ms
-to buy out-of-basin recovery, and refining the yaw grid leaves the total
-unchanged (the batched query is translation-dominated). Of the naive
+to buy out-of-basin recovery. Refining the yaw grid is free \emph{here} only
+because this window's translation grid dominates the query; in the wide
+recovery window it is not (\S\ref{sec:yawstep}). Of the naive
 alternatives, rebuilding a KD-tree per query costs $870$\,ms and
 \texttt{distance\_upper\_bound} pruning shrinks the basin artificially; the
 batched \texttt{workers=-1} query is the single largest speedup ($8\times$ over
@@ -847,8 +880,8 @@ independent source would need the convention re-established and the
 \item \textbf{One platform, one primary site.} The cross-site transfer of the
 \emph{method} is argued by construction, not measured on a second full map
 here; we flag this as the main external-validity gap.
-\item \textbf{Attitude recovery is quantised.} Our rule (yaw step $\le$
-half the refinement basin) needs that basin, which is backend-dependent; a
+\item \textbf{Attitude recovery is quantised.} Our rule (a step's half-step
+$\le$ the refinement basin) needs that basin, which is backend-dependent; a
 backend with a wider yaw basin would admit coarser steps, but we did not
 measure it. The residual $12\%$ at the operating point is structural
 ambiguity, not a tuning gap.
@@ -888,9 +921,9 @@ up to $420$\,m, or by $178^\circ$ of heading). We therefore treat the problem
 as \emph{registration recovery from an out-of-basin prior} and give a
 four-part solution: a batched distance-field search that selects an in-basin
 seed without gradient descent; one point-to-plane refinement for metric
-accuracy; the \emph{yaw-step rule} (step $\le$ half the refinement basin) that
-makes attitude recovery measurable rather than accidental, worth a factor of
-$3.3$ in failure rate at no time cost; and a residual-based acceptance test
+accuracy; a \emph{half-step rule} (a step's half-step must fit the refinement
+basin of its own dimension), worth a factor of $3.3$ in yaw at no time cost and
+$21$ points of translation failure in the wide window; and an acceptance test
 that makes the remaining failures detectable. The method holds the large-offset
 failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m at $\sim64$\,ms/frame, and
 accepts $82\%$ of registrations at a $1.0\%$ false-accept rate. We report where

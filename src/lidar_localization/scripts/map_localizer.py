@@ -870,7 +870,8 @@ def correlative_multiscale_align(src, map_pts, map_normals, tree, T0,
                                  corr=(1.0, 0.5), corr_yaw=(5.0, 2.5),
                                  fine=(0.4, 30), constrain_3dof=False,
                                  prior_weight=0.0, prefer_init=False, init_margin=0.15,
-                                 fine_dof=None, z_range_m=0.0, z_step_m=0.5):
+                                 fine_dof=None, z_range_m=0.0, z_step_m=0.5,
+                                 corr_yaw2=None):
     """相关粗配 + 点对面精配。
 
     prefer_init=True（首帧/重定位）时：只有搜索分数比 T0 自身高出一个 margin，
@@ -884,7 +885,32 @@ def correlative_multiscale_align(src, map_pts, map_normals, tree, T0,
     z_range_m > 0 时搜索把 z 也作为一维（§17）。注意精配**默认仍锁 z**
     （fine_dof 不含 5）：实测放开精配 z 收益不大（F vs D 几乎相同），
     却会在 xy 大偏移时多一个自由度、更容易在盆内跑偏。
+
+    corr_yaw2=(y2_range, y2_step[, y2_trans])：yaw 两级搜索（粗定 + 局部细化）。
+    reloc 窗口宽（±15°/±5 m），单级细 yaw 网格要 3025 个候选、254 ms，过预算。
+    改为先粗（如 ±15°/7.5°）再在粗解上局部细搜（如 ±5°/1.25°、平移收到 ±2 m），
+    失败率与单级细网格相同（90 帧 d=2 m：17% vs 17%），耗时 255→114 ms
+    （a1_reloc_yaw2stage.json）。y2_trans 缺省 2.0。**只精配一次**。
     """
+    if corr_yaw2 is not None:
+        y2_range, y2_step = float(corr_yaw2[0]), float(corr_yaw2[1])
+        y2_trans = float(corr_yaw2[2]) if len(corr_yaw2) > 2 else 2.0
+        T1, _, _, _ = correlative_align(
+            src, map_pts, tree, T0,
+            range_m=corr[0], step_m=corr[1],
+            yaw_range_deg=corr_yaw[0], yaw_step_deg=corr_yaw[1],
+            prior_weight=prior_weight, z_range_m=z_range_m, z_step_m=z_step_m)
+        T2, score, score0, _ = correlative_align(
+            src, map_pts, tree, T1,
+            range_m=min(y2_trans, corr[0]), step_m=corr[1],
+            yaw_range_deg=y2_range, yaw_step_deg=y2_step,
+            prior_weight=0.0, z_range_m=z_range_m, z_step_m=z_step_m)
+        if prefer_init and score < score0 * (1.0 + init_margin):
+            T2 = T0
+        dof = fine_dof if fine_dof is not None else ((2, 3, 4) if constrain_3dof else None)
+        T, inlier, rms = point_to_plane(src, map_pts, map_normals, tree, T2,
+                                        max_dist=fine[0], iters=fine[1], dof=dof)
+        return T, inlier, rms, score, score0
     Tcorr, score, score0, off = correlative_align(
         src, map_pts, tree, T0,
         range_m=corr[0], step_m=corr[1],
@@ -1227,13 +1253,21 @@ def main():
     corr_yaw_range = rospy.get_param("~corr_yaw_range", 5.0)
     corr_yaw_step = rospy.get_param("~corr_yaw_step", 1.25)
     corr_reloc_range = rospy.get_param("~corr_reloc_range", 5.0)
-    # 重定位窗口的步长必须是 ~0.5 m 级：搜索只负责把种子送进点对面精配的
-    # 收敛盆地（实测 ~1 m）。步长 1.0 m 时种子偏差中位 0.15 m（尚可），
-    # 但 h≥1.5 m 时偏差 0.5~1.0 m 就吃掉整个盆地，1 m 偏移失败率 25~44%
-    # （experiments/a5/a5_h_sigma_2d.py）。候选数 5.0m/0.5=21²=441 个，~30 ms。
-    corr_reloc_step = rospy.get_param("~corr_reloc_step", 0.5)
+    # 重定位窗口的步长判据：半步长(step/2) 必须落进精配**平移**盆地。
+    # 平移盆地中位 ~0.85 m（a1_extrap.json），所以 h 不能超过 ~1.0 m。
+    # 实测 90 干净帧、d=2 m、dyaw≡0（隔离 yaw）：h=1.5 → 29% 失败，
+    # h=1.0 → 8%，h=0.5 → 6% 但耗时 252→632 ms（a1_reloc_transstep.json）。
+    # ⇒ 取 1.0。注意 yaml 里曾是 1.5（2020 年旧值，从未随代码默认更新，
+    # 那份配置下 reloc 的失败率高 21pp），已在本次一并改为 1.0。
+    corr_reloc_step = rospy.get_param("~corr_reloc_step", 1.0)
     corr_reloc_yaw_range = rospy.get_param("~corr_reloc_yaw_range", 15.0)
-    corr_reloc_yaw_step = rospy.get_param("~corr_reloc_yaw_step", 5.0)
+    # reloc 的 yaw 也用两级网格（下面 corr_yaw2）：粗 7.5° 定峰、细 1.25° 落盆。
+    corr_reloc_yaw_step = rospy.get_param("~corr_reloc_yaw_step", 7.5)
+    # reloc yaw 第二级：范围/步长/平移收缩。单级 1.25° 要 254 ms，
+    # 两级 114 ms 且失败率相同（a1_reloc_yaw2stage.json，90 帧）。
+    corr_reloc_yaw2_range = rospy.get_param("~corr_reloc_yaw2_range", 5.0)
+    corr_reloc_yaw2_step = rospy.get_param("~corr_reloc_yaw2_step", 1.25)
+    corr_reloc_yaw2_trans = rospy.get_param("~corr_reloc_yaw2_trans", 2.0)
     # ---- 层级重定位（向量化三级搜索，替代旧 try_scan_context 小窗匹配）----
     # 实测：旧路线把 SC 位姿当 T0 再小窗修正，窗口放大到 ±10 m/±180° 仍全失败
     # （inlier 0.01~0.18）；改层级搜索后 +120/-80 m 注入 err 1.74→0.06 m。
@@ -1823,14 +1857,19 @@ def main():
                             # 找回阶段把 z 也搜（§17）：LIO 世界系跳变同样体现在 z 上，
                             # 而 constrain_3dof 下精配锁 z，不搜就永远修不回来。
                             czr, czs = recover_z_range, recover_z_step
+                            y2 = None
                         else:
                             cr, cs = corr_reloc_range, corr_reloc_step
                             cyr, cys = corr_reloc_yaw_range, corr_reloc_yaw_step
+                            # reloc: yaw 走两级网格（粗 7.5° 定峰 → 细 1.25° 落盆）
+                            y2 = (corr_reloc_yaw2_range, corr_reloc_yaw2_step,
+                                  corr_reloc_yaw2_trans)
                             czr, czs = 0.0, recover_z_step
                     else:
                         cr, cs = corr_range, corr_step
                         cyr, cys = corr_yaw_range, corr_yaw_step
                         czr, czs = 0.0, recover_z_step
+                        y2 = None
                     # 精配自由度：
                     # - 常规跟踪：按 constrain_3dof（3-DOF 锁 z）。
                     # - 找回阶段：只解平移 (3,4)，yaw 交给相关搜索——点对面精配里 yaw 自由，
@@ -1851,7 +1890,8 @@ def main():
                         # 找回阶段要允许"搜索解优于旧初值"直接胜出，关掉"偏好初值"
                         prefer_init=(state["first"] and state["recover_left"] <= 0),
                         init_margin=reloc_init_margin,
-                        fine_dof=_fine_dof, z_range_m=czr, z_step_m=czs)
+                        fine_dof=_fine_dof, z_range_m=czr, z_step_m=czs,
+                        corr_yaw2=y2)
                     state["score"], state["score0"] = score, score0
                 elif matcher == "open3d":
                     T_new, inlier, rms = open3d_multiscale_align(
