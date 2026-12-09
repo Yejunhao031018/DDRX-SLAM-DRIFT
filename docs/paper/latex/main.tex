@@ -539,8 +539,8 @@ fails $19\%$, and \emph{refining} yaw to $1.25^\circ$ raises that to $29\%$---a
 denser grid offers more chances to pick a wrong but equally-scored peak. Fixing
 zero yaw error and sweeping translation isolates the cause: $1.5$\,m has a
 half-step of $0.75$\,m, exceeding the translation basin on $47\%$ of $574$
-probe frames ($29\%$ at $0.5$\,m)---an upper bound the measured $29/8/6\%$
-sits below.
+probe frames ($29\%$ once the half-step is $0.5$\,m, i.e.\ step $1$\,m); the
+measured $29/8/6\%$ sits below that bound.
 
 \noindent The sweep (median error $0.010$--$0.013$\,m, inlier $1.00$) gives
 $1.5/1.0/0.5$\,m $\rightarrow$ $29\%$ (CI $20$--$38$) / $8\%$ ($2$--$13$) /

@@ -52,6 +52,7 @@ WR   = L("experiments/a5/a5_win_reloc.json")
 WC   = L("experiments/a5/a5_win_recover.json")
 RC   = L("experiments/a1/a1_reloc_transstep.json")
 RY2  = L("experiments/a1/a1_reloc_yaw2stage.json")
+A4R  = L("experiments/a4/a4_robust.json")
 A2   = L("experiments/a2/a2_roc.json")
 SW   = L("experiments/a5/a5_step_sweep.json")
 
@@ -775,7 +776,10 @@ A('<h4>reloc 窗口：为什么步长从 1.5 改到 1.0（A1-e2，90 干净帧�
 if RC:
     A('<table><tr><th>平移步长</th><th class="num">半步长</th><th class="num">失败率</th>'
       '<th class="num">耗时</th><th class="num">P(盆地&lt;半步长) 上界</th></tr>')
-    _BND = {1.5: 47.0, 1.0: 29.3, 0.5: 18.8}
+    # 上界按 a4_robust.json 的 min(ρ_along, ρ_lat) 现算，不硬编码
+    _mn = sorted(min(r["rho_along"], r["rho_lat"]) for r in A4R["rows"])
+    def _bnd(h):
+        return 100.0 * sum(1 for v in _mn if v < h) / len(_mn)
     for k, v in RC["summary"].items():
         ts = v["trans_step"]
         col = "#4ade80" if v["fail"] <= 0.10 else ("#fbbf24" if v["fail"] <= 0.35 else "#f87171")
@@ -784,7 +788,7 @@ if RC:
           f'<td class="num" style="color:{col}">{v["fail"]*100:.0f}%'
           f' <span class="dim">[{v["ci"][0]*100:.0f}–{v["ci"][1]*100:.0f}]</span></td>'
           f'<td class="num">{v["t_ms"]:.0f} ms</td>'
-          f'<td class="num dim">{_BND.get(ts, float("nan")):.0f}%</td></tr>')
+          f'<td class="num dim">{_bnd(v["half_step"]):.0f}%</td></tr>')
     A('</table>')
     A('<div class="note">最后一行是<b>可算的上界</b>：半步长超过该帧的平移盆地就必然失败。'
       '用 <code>a4_robust.json</code> 的 574 帧 min(ρ_along, ρ_lat) 算，'

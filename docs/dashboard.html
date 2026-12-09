@@ -178,7 +178,7 @@ a { color:#58a6ff; }
 <table><tr><th>平移步长</th><th class="num">半步长</th><th class="num">失败率</th><th class="num">耗时</th><th class="num">P(盆地&lt;半步长) 上界</th></tr>
 <tr><td>1.5 m <span class='dim'>(旧值)</span></td><td class="num">0.75</td><td class="num" style="color:#fbbf24">29% <span class="dim">[20–38]</span></td><td class="num">210 ms</td><td class="num dim">47%</td></tr>
 <tr><td>1 m <b>(部署)</b></td><td class="num">0.5</td><td class="num" style="color:#4ade80">8% <span class="dim">[2–13]</span></td><td class="num">252 ms</td><td class="num dim">29%</td></tr>
-<tr><td>0.5 m</td><td class="num">0.25</td><td class="num" style="color:#4ade80">6% <span class="dim">[1–10]</span></td><td class="num">632 ms</td><td class="num dim">19%</td></tr>
+<tr><td>0.5 m</td><td class="num">0.25</td><td class="num" style="color:#4ade80">6% <span class="dim">[1–10]</span></td><td class="num">632 ms</td><td class="num dim">22%</td></tr>
 </table>
 <div class="note">最后一行是<b>可算的上界</b>：半步长超过该帧的平移盆地就必然失败。用 <code>a4_robust.json</code> 的 574 帧 min(ρ_along, ρ_lat) 算，实测失败率都落在上界之下且排序一致——说明「半步长 ≤ 盆地」不是事后拟合。</div>
 <h4>reloc 窗口：yaw 用两级网格（A1-e3，同 90 帧，平移步长已固定 1.0）</h4>
