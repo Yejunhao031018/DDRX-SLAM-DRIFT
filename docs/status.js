@@ -1,1 +1,1 @@
-window.STATUS = {"state": "idle", "task": "", "done": 0, "total": 0, "logs": [], "note": "", "started": 1796727431.6064785, "updated": 1796754722.6057532};
+window.STATUS = {"state": "done", "task": "A5 消融重跑（复用线上 correlative_align）", "done": 24, "total": 24, "logs": [], "note": "20 帧 × 5 偏移，23 配置完成", "started": 1796727431.6064785, "updated": 1796787928.621866};

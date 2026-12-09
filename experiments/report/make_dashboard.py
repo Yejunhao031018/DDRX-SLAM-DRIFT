@@ -769,9 +769,9 @@ A('<div class="note">track 窗口在 2 m 偏移下失败 50–75% <b>不是 bug<
   '实测 25% → 6%（代价 27 → 41 ms，低频事件可接受）。</div>')
 
 # ---------- 消融 ----------
-A('<h2>7 · 消融（n=144，按帧聚类 bootstrap）</h2>')
+A(f'<h2>7 · 消融（n={ABL["nsample"]}，{ABL["nframe"]} 帧全速域，按帧聚类 bootstrap）</h2>')
 A('<div class="grid2">')
-A('<div class="card" style="margin:0"><h3 style="margin-top:0">部件消融</h3>')
+A('<div class="card" style="margin:0"><h3 style="margin-top:0">部件消融（重跑，复用线上 correlative_align）</h3>')
 for key in ["pure", "fine_only", "coarse_only", "full"]:
     v = ABL["ablation"][key]
     f = v["fail"]
@@ -779,20 +779,55 @@ for key in ["pure", "fine_only", "coarse_only", "full"]:
     A(f'<div class="bar-row"><span class="nm">{v["name"]}</span>'
       f'<span class="track"><span class="fill" style="width:{f*100:.0f}%;background:{col}"></span></span>'
       f'<span style="width:46px;text-align:right;color:{col};font-weight:600">{f*100:.0f}%</span></div>')
-A('<div class="figcap">粗搜贡献最大（58% → 19%），细搜再降 7 pp。'
-  '完整配置 12.5%，但含 bug；修正参数化后为 9.7%。</div>')
+_p = ABL["ablation"]["pure"]["fail"]; _f = ABL["ablation"]["full"]["fail"]
+A(f'<div class="figcap">纯 ICP {_p*100:.0f}% → 完整 {_f*100:.0f}%，四档单调下降；纯 ICP 与完整 CI 不交叠（相邻档有交叠）。'
+  f'粗搜负责把 ±3 m 位移拉进盆地，细搜消掉格点残差。</div>')
 A('</div>')
-A('<div class="card" style="margin:0"><h3 style="margin-top:0">参数敏感度（谨慎解读）</h3>')
+A('<div class="card" style="margin:0"><h3 style="margin-top:0">参数敏感度（修正后已平台化）</h3>')
 A('<table><tr><th>维度</th><th>取值 → 失败率</th></tr>')
-A('<tr><td>粗搜步长</td><td>0.5→4%, 1.0→12%, 1.5→29%, 2.0→17% <span class="dim">非单调</span></td></tr>')
-A('<tr><td>粗搜范围</td><td>±1→29%, ±2→17%, ±3→12%, ±4→17%</td></tr>')
-A('<tr><td>yaw 覆盖</td><td>±0°→27%, ±3°→19%, ±6→12%, ±12→12%</td></tr>')
-A('<tr><td>搜索图体素</td><td>0.25→10%, 0.5→12%, 1.0→17%</td></tr>')
-A('<tr><td>打分点数</td><td>50→21%, 100→15%, 200→12%, 400→19%</td></tr>')
+
+def _srow(label, keys):
+    vals = [ABL["ablation"][k]["fail"] for k in keys]
+    cell = " · ".join(f"{k}→{v*100:.0f}%" for k, v in zip(
+        [k.replace("step", "").replace("rng", "±").replace("yaw", "±").replace("vox", "")
+         .replace("nsc", "") for k in keys], vals))
+    A(f'<tr><td>{label}</td><td>{cell}</td></tr>')
+
+_srow("粗搜步长", ["step0.5", "step1.0", "step1.5", "step2.0"])
+_srow("粗搜范围", ["rng1.0", "rng2.0", "rng3.0", "rng4.0"])
+_srow("yaw 覆盖", ["yaw0.0", "yaw3.0", "yaw6.0", "yaw12.0"])
+_srow("搜索图体素", ["vox0.25", "vox0.5", "vox1.0"])
+_srow("打分点数", ["nsc50", "nsc100", "nsc200", "nsc400"])
 A('</table>')
-A('<div class="figcap">n=48 时 Wilson 95% CI 宽达 ±10 pp，'
-  '步长 0.5 的「4%」只差一个样本，不能当结论。</div>')
+A('<div class="figcap">修正两个缺陷后参数不再敏感：步长 0.5–1.5 平台、范围 ≥2 m 平台、'
+  'yaw ≥3° 平台。唯一稳健最优：打分点数别低于 100。</div>')
 A('</div></div>')
+
+# 速度分层（本轮最强单一发现）
+A('<div class="card"><h3 style="margin-top:0">速度几乎完全决定成败（延迟位移 d≈v·δ 的直接后果）</h3>')
+A('<table><tr><th>速度 v</th><th>n</th><th>失败率</th><th></th></tr>')
+_sp = {i: f["sp"] for i, f in enumerate(ABL["frames"])}
+_rows = ABL["rows_by_config"]["full"]
+for lo, hi in [(1, 2), (2, 4), (4, 6), (6, 7.5)]:
+    sel = [r for r in _rows if lo <= _sp[r["fi"]] < hi]
+    if not sel:
+        continue
+    rate = 100 * sum(1 for r in sel if not r["ok"]) / len(sel)
+    col = "#2dd4bf" if rate < 5 else ("#f59e0b" if rate < 25 else "#ef4444")
+    barw = min(rate, 100)
+    A(f'<tr><td>{lo}–{hi} m/s</td><td>{len(sel)}</td>'
+      f'<td style="color:{col};font-weight:600">{rate:.0f}%</td>'
+      f'<td><span class="track" style="display:inline-block;width:120px">'
+      f'<span class="fill" style="width:{barw:.0f}%;background:{col}"></span></span></td></tr>')
+A('</table>')
+_low = [r for r in _rows if _sp[r["fi"]] < 4]
+_hi = [r for r in _rows if _sp[r["fi"]] >= 4]
+_rl = 100 * sum(1 for r in _low if not r["ok"]) / max(len(_low), 1)
+_rh = 100 * sum(1 for r in _hi if not r["ok"]) / max(len(_hi), 1)
+A(f'<div class="figcap">v&lt;4 m/s 失败率 {_rl:.0f}%，v≥4 m/s {_rh:.0f}%。'
+  '低速/高速帧的 base 误差相近（0.070 vs 0.066），排除「低速帧本来更干净」，速度本身是主因。'
+  '旧版「12.5%」偏乐观，因为它几乎没采到高速段。</div>')
+A('</div>')
 
 # ---------- 预算 ----------
 A('<h2>8 · 实时预算：为什么不做 K 次完整 ICP</h2>')
@@ -978,7 +1013,8 @@ A('<li><b>更新论文草稿</b>：把 §12.4/§14 的新数字写进 <code>DRAF
   '并把两个缺陷写成方法章的一节（可复现的工程正确性）</li>')
 A('<li>z 维已定位并修复（真 bug + refine 模式）；剩余 8 帧坏在深漂移尾段，属数据/建图残差</li>')
 A('<li>补 A1 真实延迟闭环（需新采数据，不能用注入偏移替代）</li>')
-A('<li>A5 消融重跑（现数字受两个缺陷污染，预期 full 配置会明显好于 12.5%）</li>')
+A('<li>A1 真实延迟闭环（需采新数据）</li>')
+A('<li>DRAFT_v4.md 改写为方法导向 + IEEEtran LaTeX</li>')
 A('<li>转 IEEEtran LaTeX，<code>tectonic</code> 编译，逐页目检</li>')
 A('</ul></div>')
 
@@ -990,7 +1026,7 @@ for src in ["a3/a3_final.json · A3 重跑（绕自身 + σ 耦合）",
             "a5/a5_grid_bound.json · 步长-σ 机制分离",
             "a5/a5_h_sigma_2d.py · h×σ 热力图（控制台输出）",
             "a5/a5_fail_attrib.json · 失败归因",
-            "a5/a5_ablation.json · 消融（**基于旧搜索，待重跑**）",
+            "a5/a5_ablation.json · 消融（重跑，复用线上 correlative_align）",
             "a5/a5_param.json · 杠杆项 |t₀|",
             "a5/a5_win_{track,reloc,recover}.json · 部署窗口",
             "a2/a2_roc.json · A2 重跑（1152 次配准）",
