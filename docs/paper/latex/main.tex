@@ -81,7 +81,7 @@ distance-field search} scores every translation--yaw seed in one vectorised
 nearest-neighbour query---no gradient descent, hence no wrong minimum---and one
 point-to-plane refinement restores metric accuracy. On $69$ clean frames this
 holds the large-offset failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m against
-$16$--$100\%$ for single-start ICP, at $\sim64$\,ms/frame, flat in offset. The
+$16$--$100\%$ for single-start ICP, at $\sim62$\,ms/frame, flat in offset. The
 binding constraint is grid \emph{quantisation}, not the search range; the
 final grid's half-step must fit the refinement basin of its own dimension. A
 \emph{two-signal acceptance test}
@@ -163,11 +163,11 @@ $0.86^\circ$ basin at its $90$th percentile. This reframes the task from
 from an out-of-basin prior'' (solvable).
 
 \item \textbf{A batched distance-field seed search $+$ single refinement.}
-Instead of $K$ independent ICP runs (compute-infeasible) or an offline basin
-field (whose premise we falsify---\S\ref{sec:why}), we score all seeds of a
-coarse translation--yaw grid in \emph{one} vectorised nearest-neighbour query,
-then run a single point-to-plane refinement. This holds the large-offset
-failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m at $\sim 64$\,ms/frame.
+Instead of $K$ independent ICP runs---$3300\times$ the per-candidate price---or
+an offline basin field (whose premise we falsify---\S\ref{sec:why}), we score
+all seeds of a coarse translation--yaw grid in \emph{one} vectorised
+nearest-neighbour query, then run a single point-to-plane refinement. This holds the large-offset
+failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m at $\sim 62$\,ms/frame.
 
 \item \textbf{A half-step rule on both grids.} The constraint is grid
 quantisation, not range: on the final grid before refinement, a step's
@@ -211,7 +211,10 @@ The prior map \texttt{loc\_robust\_1123\_222906} has $1.67$\,M points at
 $0.25$\,m voxels; its stored normal fields are identically zero, so normals
 are recomputed by PCA ($k{=}12$) and cached. Registration is single-stage
 point-to-plane ICP with correspondence gate $\texttt{max\_dist}=0.4$\,m and
-$30$ iterations---the backend we optimize and evaluate against throughout.
+$30$ iterations---the backend we optimize and evaluate against throughout. All
+timings are wall-clock on an AMD Ryzen~9 8945HX (32 threads), every method
+using the same 16-worker pool, and every baseline is calibrated before it is
+reported (below).
 
 \textbf{Primary dataset.} \texttt{loc\_robust.bag}, $304$\,s, $2763$ frames,
 speed p50 $5.3$\,m/s, p90 $6.8$, p99 $28.5$, max $29.1$\,m/s. Baseline
@@ -264,6 +267,17 @@ initialise at the ground-truth pose at $t_k+\delta$, separating translation
 \emph{stale} or with a \emph{causal} constant-velocity predictor, to measure
 how much of each channel survives.
 \end{itemize}
+
+\textbf{Baselines are calibrated.} NDT is tuned, not defaulted: $9$
+configurations (voxel, covariance regularisation, 6- vs.\ 3-DOF) over $78$
+frames $\times$ $7$ offsets select $1.0$\,m, $\lambda_{\min}{=}0.50$,
+$(r_z,t_x,t_y)$; the library defaults fail $97.6\%$, an artefact we do not
+report as a baseline. Scan Context is built from $691$ real scan frames and
+returns $xy$ plus absolute yaw, taking $z$ and roll/pitch from the query prior:
+it is a \emph{no-prior-pose} line, so we report it separately rather than
+compare it with the prior-based rows. Where the comparison \emph{is}
+apples-to-apples---same SC seed, different backend---a single ICP fails
+$37.7\%$ and our search $23.2\%$ ($+10/-0$ frames, exact $p=1.95\times10^{-3}$).
 
 \textbf{Reproducibility.} Fixed random seeds throughout; every failure rate is
 reported with a \emph{frame-clustered bootstrap} $95\%$ CI (samples on one
@@ -357,14 +371,20 @@ and the proposed method (Table~\ref{tab:a3}):
 \begin{table}[t]
 \centering
 \caption{Recovery from an injected offset, $69$ clean frames, body-frame
-error, relative criterion. Pure ICP vs.\ the proposed method. Intervals
-overlap across the offset column: the method's rate is flat, not trending.}
+error, relative criterion. Pure ICP, NDT (tuned), $K$-starting ICP at two seed
+spacings, and the proposed method. Intervals overlap across the offset column:
+the method's rate is flat. The $K$-ICP zeros are lattice-phase coincidences, not
+capability (\S\ref{sec:method}).}
 \label{tab:a3}
+\setlength{\tabcolsep}{5.2pt}
 \begin{tabular}{lcccccc}
 \toprule
 offset $d$ (m) & 0.5 & 1.0 & 1.5 & 2.0 & 2.5 & 3.0\\
 \midrule
 pure ICP & 16\% & 43\% & 72\% & 91\% & 99\% & 100\%\\
+NDT (best config) & 28\% & 39\% & 64\% & 81\% & 88\% & 94\%\\
+$K$-ICP, $K{=}9$ & 17\% & 29\% & 14\% & 0\% & 16\% & 42\%\\
+$K$-ICP, $K{=}15$ & 16\% & 16\% & 0\% & 16\% & 16\% & 0\%\\
 \textbf{ours} & \textbf{6\%} & \textbf{9\%} & \textbf{10\%} &
 \textbf{4\%} & \textbf{9\%} & \textbf{12\%}\\
 ours err.\ p50 & 0.019 & 0.018 & 0.020 & 0.019 & 0.020 & 0.020\\
@@ -425,7 +445,7 @@ method.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=0.84\columnwidth]{fig_method/fig2_basin.png}
+\includegraphics[width=0.78\columnwidth]{fig_method/fig2_basin.png}
 \caption{The convergence basin is a distribution. Empirical CDF of the
 per-frame $50\%$-recovery radius along-track (solid) and lateral (dashed),
 $574$ frames. The median is near $1$\,m, but the lower tail reaches $\sim
@@ -447,12 +467,18 @@ refine the best one.
 %==============================================================
 \section{The Recovery Method}\label{sec:method}
 %==============================================================
-\textbf{Design constraint.} We cannot run $K$ independent ICP refinements: a
-single refinement costs $35$--$80$\,ms on this map, so $K\ge 3$ exceeds the
-$100$\,ms frame budget outright, and $K$ would have to grow with the offset.
-We instead spend the budget on a cheap, wide \emph{search} that never uses
-gradient descent (so it cannot fall into a local minimum), followed by exactly
-one refinement.
+\textbf{Design constraint: cost domination, not prohibition.} Refining from a
+prior costs $62$\,ms (p50) here. We priced multi-start ICP honestly on 16 cores
+with a persistent pool: $K{=}15$ seeds at $1.5$\,m cost $230$\,ms, $K{=}21$ at
+$1.0$\,m $372$\,ms, and only $K{=}39$ at $0.5$\,m reaches $0\%$ failure, at
+$499$\,ms---$8\times$ our whole $62$\,ms pipeline, $29\times$ the budget in
+CPU. Coarser lattices fail by seed \emph{phase}, not by frame (on-seed
+offsets $0\%$, halfway $12$--$16\%$, the same $\sim$11 frames), so no fixed
+lattice guarantees an in-basin seed for an unknown offset. The decisive reason
+is per-candidate price: a distance-field score costs $\sim$22\,$\mu$s (one
+batched query over all $650$ candidates) against $73$\,ms per ICP---$3300\times$.
+We therefore pay for $650$ gradient-free search candidates and one refinement;
+multi-start ICP pays the ICP price $K$ times.
 
 \textbf{Batched distance-field seed search.} For a scan with $M$ points, we
 enumerate a coarse grid of candidate transforms---translation $(dx,dy)$ over
@@ -557,7 +583,7 @@ released configuration.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\columnwidth]{fig_method/fig1_recovery.png}
+\includegraphics[width=0.86\columnwidth]{fig_method/fig1_recovery.png}
 \caption{Recovery from an injected offset with \emph{no delay} in the loop.
 Pure single-start ICP fails from $16\%$ at $0.5$\,m to $100\%$ at
 $3.0$\,m (grey); the batched search $+$ single refinement holds $4$--$12\%$
@@ -712,7 +738,7 @@ so we report it separately rather than fold it into the method's accuracy.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=0.86\columnwidth]{fig_method/fig5_z_col.png}
+\includegraphics[width=0.76\columnwidth]{fig_method/fig5_z_col.png}
 \caption{The vertical axis is a map convention. (a) End-to-end bad-frame rate
 over $92$ frames: oracle $7\%$, \texttt{refine} $9\%$, \texttt{anchor} $22\%$,
 \texttt{plane} $91\%$. (b) Closed-loop LOST frames over $2769$ frames:
@@ -766,7 +792,7 @@ mid-to-low-speed recovery.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\columnwidth]{fig_method/fig3_speed.png}
+\includegraphics[width=0.86\columnwidth]{fig_method/fig3_speed.png}
 \caption{Failure is set by speed, not offset. Failure rate of the full method
 against vehicle speed, over the same fixed $100$ samples: $0\%$ below
 $4$\,m/s, $\sim30\%$ above. The baseline error is similar in both bands, so
@@ -783,34 +809,30 @@ $45\%$---the yaw component of the offset is real, not noise) and \textbf{scoring
 points $\ge 100$} ($50$ points give $36\%$). Step $2.0$\,m degrades ($32\%$),
 consistent with the kernel-width coupling below.
 
-\textbf{Timing.} Search $14.5$\,ms $+$ refinement $49.2$\,ms $\approx$
-$\mathbf{64}$\,\textbf{ms/frame}, $64\%$ of a $100$\,ms ($10$\,Hz) budget, and
-independent of offset magnitude. The dominant cost is the refinement, which is
-a fixed cost of doing metric registration at all; the search adds $\sim15$\,ms
-to buy out-of-basin recovery. Refining the yaw grid is free \emph{here} only
-because this window's translation grid dominates the query; in the wide
-recovery window it is not (\S\ref{sec:yawstep}). Of the naive
-alternatives, rebuilding a KD-tree per query costs $870$\,ms and
-\texttt{distance\_upper\_bound} pruning shrinks the basin artificially; the
-batched \texttt{workers=-1} query is the single largest speedup ($8\times$ over
-single-threaded).
+\textbf{Timing.} Search $14.5$\,ms $+$ refinement $47.9$\,ms $\approx$
+$\mathbf{62}$\,\textbf{ms/frame} ($62\%$ of a $100$\,ms/$10$\,Hz budget),
+independent of offset. On the same 16 cores, NDT costs $82$\,ms per
+iteration and Scan-Context retrieval $7.6$\,ms (plus one refinement and an
+offline database pass); the $K$-fold ICP prices are above. The refinement is a
+fixed cost of metric registration; the search adds $\sim15$\,ms to buy
+out-of-basin recovery. Refining the yaw grid is free \emph{here} only because
+this window's translation grid dominates the query; in the wide recovery window
+it is not (\S\ref{sec:yawstep}). Of the naive alternatives, rebuilding a
+KD-tree per query costs $870$\,ms and \texttt{distance\_upper\_bound} pruning
+shrinks the basin artificially; the batched \texttt{workers=-1} query is the
+largest speedup ($8\times$ over single-threaded).
 
 \textbf{Two defects we found and fixed---reported because they are common.}
-(i)~\emph{Yaw about the map origin.} A naive candidate parameterisation rotates
-the pose about the world origin, $p'=R_z(R_0 s+t_0)$. When the pose is far from
-the origin (median $|t_0|=24.5$\,m here), an $8^\circ$ yaw shifts the cloud by
-$2|t_0|\sin 4^\circ\approx 3.4$\,m---the entire search grid---so the grid
-contains no correctly-rotated candidate and the optimizer settles on a fixed
-pseudo-solution. Rotating about the pose's own frame, $p'=R_z(R_0 s)+t_0+
-(dx,dy,0)$, removes the lever arm and nearly halves the failure rate
-($20.1\%\rightarrow 9.7\%$, paired). This is a low-cost, reproducible
-correctness fix for any correlative matcher operating far from the map origin.
-(ii)~\emph{Kernel width not coupled to step.} Fixing $\sigma$ while the grid
-step $h$ is coarse makes the true solution, which falls between nodes, score as
-absent; coupling $\sigma_{\text{eff}}=\max(\sigma,1.5h)$ removes the artefact
-and flattens the step sensitivity. Both are ``engineering correctness''
-findings that silently bias benchmark numbers; both inflated failure rates in
-an earlier version of our own results.
+(i)~\emph{Yaw about the map origin.} Rotating candidates about the world
+origin, $p'=R_z(R_0 s+t_0)$, gives an $8^\circ$ yaw a $2|t_0|\sin 4^\circ
+\approx 3.4$\,m lever at the median $|t_0|=24.5$\,m---the entire grid---so no
+correctly-rotated candidate exists and the search settles on a fixed
+pseudo-solution. Rotating about the pose's own frame nearly halves the failure
+rate ($20.1\rightarrow 9.7\%$, paired). (ii)~\emph{Kernel width not coupled to
+step.} A fixed $\sigma$ with a coarse $h$ scores the true solution, which falls
+between nodes, as absent; $\sigma_{\text{eff}}=\max(\sigma,1.5h)$ removes the
+artefact. Both are correctness fixes that silently biased our own earlier
+numbers.
 
 %==============================================================
 \section{Relation to Prior Work}\label{sec:rel}
@@ -862,77 +884,75 @@ open.
 %==============================================================
 \section{Limitations}\label{sec:limits}
 %==============================================================
-\begin{itemize}
-\item \textbf{Speed-bounded.} Measured failure is $\sim0\%$ below $4$\,m/s and
-$\sim30\%$ above it; the method is not claimed to solve high-speed, long-straight
-ambiguity. Closing that gap needs temporal or multi-sensor constraints, not a
-better single-frame search.
-\item \textbf{Basin and threshold are backend-dependent.} All numbers are
-conditional on single-stage point-to-plane at $\texttt{max\_dist}=0.4$; a
-coarse-to-fine backend would widen the basin and shift the absolute failure
-rates, and $\rms\le0.12$ needs recalibration for a different map, backend or
-site (only $\rms_{\text{thresh}}\approx1.05\,\rms_{\text{success,p99}}$ is
-transferable). The \emph{method} (search $+$ refine $+$ accept) is
-backend-agnostic.
-\item \textbf{Vertical axis depends on map convention.} We handle it for maps
-built by the same LIO ($T_{\text{map,cinit},z}\approx 0$); a map from an
-independent source would need the convention re-established and the
+\textbf{Speed-bounded.} Measured failure is $\sim0\%$ below $4$\,m/s and
+$\sim30\%$ above it; the method is not claimed to solve high-speed,
+long-straight ambiguity---closing that gap needs temporal or multi-sensor
+constraints, not a better single-frame search.
+
+\textbf{Basin, threshold and attitude resolution are backend-dependent.} All
+numbers are conditional on single-stage point-to-plane at
+$\texttt{max\_dist}=0.4$; a coarse-to-fine backend would widen the basin (and
+its yaw basin would admit coarser steps, unmeasured here) and shift the
+absolute failure rates, and $\rms\le0.12$ needs recalibration for a different
+map, backend or site (only
+$\rms_{\text{thresh}}\approx1.05\,\rms_{\text{success,p99}}$ is transferable).
+Our half-step rule needs that basin, so attitude recovery is quantised by it.
+The \emph{method} (search $+$ refine $+$ accept) is backend-agnostic, and the
+residual $12\%$ at the operating point is structural ambiguity, not a tuning
+gap.
+
+\textbf{Vertical axis depends on map convention.} We handle it for maps built by
+the same LIO ($T_{\text{map,cinit},z}\approx 0$); a map from an independent
+source would need the convention re-established and the
 \texttt{anchor}/\texttt{refine} choice re-validated.
-\item \textbf{One platform, one primary site.} The cross-site transfer of the
+
+\textbf{One platform, one primary site.} The cross-site transfer of the
 \emph{method} is argued by construction, not measured on a second full map
 here; we flag this as the main external-validity gap.
-\item \textbf{Attitude recovery is quantised.} Our rule (a step's half-step
-$\le$ the refinement basin) needs that basin, which is backend-dependent; a
-backend with a wider yaw basin would admit coarser steps, but we did not
-measure it. The residual $12\%$ at the operating point is structural
-ambiguity, not a tuning gap.
-\item \textbf{Prior error sources are studied by injection.} The
-\texttt{/initialpose} gross errors are real ($0.09$--$420$\,m, up to
-$178^\circ$ yaw); their magnitudes are injected into clean scans rather than
-replayed live, because the recordings contain no matching loss-and-reset
-sequence.
-\item \textbf{In-sweep motion distortion} is not modelled; where it dominates
-(high speed), the static offset probe and a live replay would diverge, and the
-method inherits that divergence.
-\item \textbf{A legacy metric inflated translation error.} Error measured as
-$T_{\mathrm{est}}T_{\mathrm{true}}^{-1}$ has a lever term that turns small
-attitude residuals into phantom translations far from the map origin; the old
-$58$-frame subset is a strict subset of the corrected $69$, and the pure-ICP
-numbers are unaffected because they depend only on which frames are clean.
-\item \textbf{Cheap surrogates for the basin do not work.} The Hessian of the
-registration cost (partial correlation $+0.044$, AUC $0.554$, LOO $R^2<0$) and
-the residual/point-count/speed triple (AUC $0.54$ for ``basin $<0.5$\,m'',
-joint $R^2=0.037$) both fail to predict it---which is why the basin must be
-probed in frame rather than looked up or inferred.
-\end{itemize}
+
+\textbf{Prior error sources are studied by injection, and in-sweep distortion
+is not modelled.} The \texttt{/initialpose} gross errors are real
+($0.09$--$420$\,m, up to $178^\circ$ yaw); their magnitudes are injected into
+clean scans rather than replayed live, because the recordings contain no
+matching loss-and-reset sequence. Where sweep distortion dominates (high
+speed), a live replay would diverge and the method inherits that.
+
+\textbf{A legacy metric inflated translation error.} Measuring error as
+$T_{\mathrm{est}}T_{\mathrm{true}}^{-1}$ adds a lever term that turns small
+attitude residuals into phantom translations; \S\ref{sec:setup} reports the
+body-frame metric and the affected $58\rightarrow69$ reclassification.
+
+\textbf{Cheap surrogates for the basin do not work.} Neither the Hessian of
+the registration cost (partial corr.\ $+0.044$, AUC $0.554$, LOO $R^2<0$) nor a
+residual/point-count/speed triple (AUC $0.54$, joint $R^2=0.037$) predicts
+it---so the basin must be probed in frame, not looked up.
 
 %==============================================================
 \section{Conclusion}\label{sec:concl}
 %==============================================================
-The robustness of LiDAR map localization is limited by the \emph{prior}, not
-by the clock. We tested the latency story on our own system and it failed three
-ways: the deployed architecture does not carry a pipeline delay into the prior,
-the recordings are synchronised to $1.4$\,ms, and a causal constant-velocity
-predictor that sees only the past collapses a $100$\,ms translational staleness
-from $0.54$\,m to $0.011$\,m median. What survives prediction is the
-\emph{attitude} channel---a $90$th-percentile yaw residual of $0.82^\circ$
-against a measured refinement basin of $0.86^\circ$---and what triggers failure
-in practice is a missing or grossly wrong prior (\texttt{/initialpose} off by
-up to $420$\,m, or by $178^\circ$ of heading). We therefore treat the problem
-as \emph{registration recovery from an out-of-basin prior} and give a
-four-part solution: a batched distance-field search that selects an in-basin
-seed without gradient descent; one point-to-plane refinement for metric
-accuracy; a \emph{half-step rule} (a step's half-step must fit the refinement
-basin of its own dimension), worth a factor of $3.3$ in yaw at no time cost and
-$21$ points of translation failure in the wide window; and an acceptance test
-that makes the remaining failures detectable. The method holds the large-offset
-failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m at $\sim64$\,ms/frame, and
-accepts $82\%$ of registrations at a $1.0\%$ false-accept rate. We report where
-it stops---speed-bounded above $4$\,m/s, along-track ambiguous on straights---and
-a vertical-axis finding that a naive reading would have mis-attributed to the
-search. The lesson is that robustness comes from \emph{where you start the
+LiDAR map localization robustness is limited by the \emph{prior}, not the
+clock. The latency story failed three ways on our own system: the deployed
+architecture does not carry a pipeline delay into the prior, the recordings are
+synchronised to $1.4$\,ms, and a causal constant-velocity predictor collapses a
+$100$\,ms translational staleness from $0.54$\,m to $0.011$\,m median. What
+survives prediction is the \emph{attitude} channel---a $90$th-percentile yaw
+residual of $0.82^\circ$ against a measured refinement basin of
+$0.86^\circ$---and what triggers failure in practice is a missing or grossly
+wrong prior (\texttt{/initialpose} off by up to $420$\,m or $178^\circ$). We
+therefore treat the problem as \emph{registration recovery from an out-of-basin
+prior} and give a four-part solution: a batched distance-field search that
+selects an in-basin seed without gradient descent; one point-to-plane refinement
+for metric accuracy; a \emph{half-step rule} (a step's half-step must fit the
+refinement basin of its own dimension), worth $3.3\times$ in yaw at no time cost
+and $21$ points of translation failure in the wide window; and an acceptance
+test that makes the remaining failures detectable. The method holds the
+large-offset failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m at
+$\sim62$\,ms/frame and accepts $82\%$ of registrations at $1.0\%$ false accept.
+We report where it stops---speed-bounded above $4$\,m/s, along-track ambiguous
+on straights---and a vertical-axis finding a naive reading would have
+mis-attributed to the search. Robustness comes from \emph{where you start the
 registration, at what angular resolution, and how you verify it}---not from a
-perfect clock, and not even from a perfect predictor.
+perfect clock, nor even a perfect predictor.
 
 %==============================================================
 \begin{thebibliography}{99}
@@ -969,18 +989,16 @@ loop closure in 2D LIDAR SLAM,'' in \emph{Proc. ICRA}, 2016, pp.~1271--1278.
 Trans. Pattern Anal. Mach. Intell.}, vol.~38, no.~11, pp.~2241--2254, 2016.
 \bibitem{teaser} H.~Yang, J.~Shi, and L.~Carlone, ``TEASER,'' \emph{IEEE Trans.
 Robot.}, vol.~37, no.~2, pp.~314--333, 2021.
-\bibitem{galilean} G.~Delama, M.~Scheiber, Y.~Ge, T.~Hamel, S.~Weiss, and
-R.~Mahony, ``Galilean state estimation for inertial navigation systems with
-unknown time delay,'' arXiv:2605.13266, 2026.
+\bibitem{galilean} G.~Delama \emph{et al.}, ``Galilean state estimation for
+inertial navigation with unknown time delay,'' arXiv:2605.13266, 2026.
 \bibitem{lostintime} J.~Kelly, P.~T.~Kyaw, and M.~Giamou, ``Lost in time?
 Continuous symmetry and identifiability in aided inertial navigation with
-unknown measurement delays,'' in \emph{Proc. MFI}, 2026, arXiv:2607.03699.
-\bibitem{tmech} ``Delay-aware multimodal asynchronous fusion for localization
-in autonomous racing,'' \emph{IEEE/ASME Trans. Mech.}, 2026.
-\bibitem{timreloc} R.~Peng, T.~Wang, T.~Zhang, Y.~Cai, X.~Ning, M.~Fu, R.~Jin,
-and Y.~Yang, ``Real-time and robust LiDAR-centric localization system for
-high-speed autonomous racing,'' \emph{IEEE Trans. Instrum. Meas.}, vol.~75,
-2026, art.~8513215.
+unknown delays,'' in \emph{Proc. MFI}, 2026.
+\bibitem{tmech} ``Delay-aware multimodal asynchronous fusion for autonomous
+racing,'' \emph{IEEE/ASME Trans. Mech.}, 2026.
+\bibitem{timreloc} R.~Peng \emph{et al.}, ``Real-time and robust LiDAR-centric
+localization for high-speed racing,'' \emph{IEEE Trans. Instrum. Meas.},
+vol.~75, 2026, art.~8513215.
 \end{thebibliography}
 
 \end{document}

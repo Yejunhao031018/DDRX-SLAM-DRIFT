@@ -55,6 +55,10 @@ RY2  = L("experiments/a1/a1_reloc_yaw2stage.json")
 A4R  = L("experiments/a4/a4_robust.json")
 A2   = L("experiments/a2/a2_roc.json")
 SW   = L("experiments/a5/a5_step_sweep.json")
+# 基线公平性（本轮新增，全部从 JSON 现算）
+FS   = L("experiments/a3/a3_fairness_summary.json")   # 常驻池 + 部署耗时
+KD   = L("experiments/a3/a3_kicp_density.json")       # 格点相位曲线
+BL   = L("experiments/a3/a3_baselines.json")          # 各基线失败率
 
 # ---- |t0| 实测分布（a5_param.json 的 frames） ----
 _T0 = [f["t0n"] for f in PARM["frames"]]
@@ -376,24 +380,32 @@ def chart_noise():
 #  图 6：实时预算
 # ============================================================
 def chart_budget():
-    c = Chart(760, 300)
-    rows = [
-        ("本方法（搜索+精配）", 92, "#2dd4bf", "65–92 ms"),
-        ("单次精配（部署实测）", 46, "#22c55e", "45.9 ms"),
-        ("K=3 次完整 ICP", 246, "#f59e0b", "246 ms"),
-        ("K=5 次完整 ICP", 403, "#f97316", "403 ms"),
-        ("K=9 次完整 ICP", 733, "#ef4444", "733 ms"),
-        ("K=15 次完整 ICP", 1210, "#b91c1c", "1210 ms"),
-    ]
-    x0, x1, y0, y1 = 0, 1300, 0, len(rows)
-    xticks = [0, 300, 600, 900, 1200]
-    # 自定义轴
+    """公平耗时对照：全部从 a3_fairness_summary.json / a3_baselines.json 现算。"""
+    ours = FS["ours_deploy_ms"]
+    rows = [("本方法（搜索+精配）", ours, "#2dd4bf",
+             f"{FS['ours_search_ms']:.0f}+{FS['ours_refine_ms']:.0f} ms")]
+    for K in (15, 21, 39):
+        z = FS["kicp"][str(K)]
+        col = {"15": "#f59e0b", "21": "#f97316", "39": "#ef4444"}[str(K)]
+        rows.append((f"多起点 ICP K={K}（16 进程常驻池）", z["wall_ms"], col,
+                     f"{z['wall_ms']:.0f} ms"))
+    # NDT 最优配置（从 sweep JSON 现取：1.0 m / eig0.50 / 3dof）
+    try:
+        ndt = [c for c in L("experiments/a3/a3_ndt_sweep.json")["configs"]
+               if c["tag"] == "1.0m/eig0.50/3dof"][0]["t_ms"]
+    except Exception:
+        ndt = 82.0
+    rows.append(("NDT（最优配置）", ndt, "#a78bfa", f"{ndt:.0f} ms"))
+    vmax = max(r[1] for r in rows) * 1.12
+    c = Chart(780, 320)
+    x0, x1 = 0, vmax
+    xticks = [0, 200, 400, 600, 800]
+    xticks = [t for t in xticks if t <= vmax]
     for t in xticks:
         xx = c.sx(t, x0, x1)
         c.add(f'<line x1="{xx:.1f}" y1="{c.pt}" x2="{xx:.1f}" y2="{c.h-c.pb}" stroke="#21262d"/>')
         c.add(f'<text x="{xx:.1f}" y="{c.h-c.pb+18}" fill="#8b949e" font-size="11" '
               f'text-anchor="middle">{t} ms</text>')
-    # 10Hz 线性
     xb = c.sx(100, x0, x1)
     c.add(f'<line x1="{xb:.1f}" y1="{c.pt}" x2="{xb:.1f}" y2="{c.h-c.pb}" '
           f'stroke="#22c55e" stroke-width="1.5" stroke-dasharray="5 4"/>')
@@ -409,6 +421,7 @@ def chart_budget():
           f'stroke="#484f58" stroke-width="1.5"/>')
     return c.svg()
 
+# ============================================================
 # ============================================================
 #  图 7：A2 成功率 vs 偏移（新旧对照）
 # ============================================================
@@ -872,11 +885,85 @@ A(f'<div class="figcap">v&lt;4 m/s 失败率 {_rl:.0f}%，v≥4 m/s {_rh:.0f}%�
 A('</div>')
 
 # ---------- 预算 ----------
-A('<h2>8 · 实时预算：为什么不做 K 次完整 ICP</h2>')
+A('<h2>8 · 实时预算：为什么不做 K 次完整 ICP（公平口径）</h2>')
 A('<div class="card"><div class="figwrap">')
 A(chart_budget())
-A('</div><div class="figcap">部署单次精配 45.9 ms；K 次完整 ICP 线性爆炸。'
-  '批量距离场查询相对逐候选循环提速 20–22×，这是本方法能进 10 Hz 预算的关键。</div></div>')
+A('</div><div class="figcap">'
+  f'<b>两边都用 16 核并行</b>（我们是 KD-tree 多线程，多起点 ICP 是常驻进程池）。'
+  f'本方法 {FS["ours_deploy_ms"]:.0f} ms；多起点 ICP K=15/21/39 分别 '
+  f'{FS["kicp"]["15"]["wall_ms"]:.0f}/{FS["kicp"]["21"]["wall_ms"]:.0f}/'
+  f'{FS["kicp"]["39"]["wall_ms"]:.0f} ms。'
+  '<b>撤回早前的「17×/45×」</b>：那是拿基线串行耗时比我们的多核耗时，不对等。'
+  '真实倍数 3.8–8.3×（墙钟），按总 CPU 是 11–29× 预算。</div></div>')
+
+A('<div class="card"><h3>为什么不直接多起点：格点相位效应</h3>')
+A('<table><tr><th>种子间距</th><th class="num">K</th><th class="num">墙钟</th>'
+  '<th>落格点上</th><th>落格点间</th><th>判读</th></tr>')
+_off_on = {}
+for z in KD["configs"]:
+    step = z["along_step"]
+    on = [o for o in KD["offs"] if o > 0 and abs(o / step - round(o / step)) < 1e-6]
+    off_ = [o for o in KD["offs"] if o > 0 and o not in on]
+    f_on = (sum(z["per_off"][str(o)]["fail"] for o in on) / len(on)) if on else 0.0
+    f_off = (sum(z["per_off"][str(o)]["fail"] for o in off_) / len(off_)) if off_ else 0.0
+    wall = FS["kicp"].get(str(z["K"]), {}).get("wall_ms", z["t_ms"])
+    A(f'<tr><td>{z["name"]}</td><td class="num">{z["K"]}</td>'
+      f'<td class="num">{wall:.0f} ms</td>'
+      f'<td class="num" style="color:#5eead4">{100*f_on:.0f}%</td>'
+      f'<td class="num" style="color:#f87171">{100*f_off:.0f}%</td>'
+      f'<td class="dim">{"能保证覆盖，但贵" if f_off < 0.01 else "靠种子碰巧对准"}</td></tr>')
+A('</table>')
+A('<div class="figcap">K=15/21 的失败完全由「偏移 d 相对种子格点的相位」决定：'
+  'd 落在种子上 0% 失败，落在半格 12–16% 失败，且永远是同一批 11 帧。'
+  '加密到 0.5 m（K=39）才全 0%，代价 499 ms。'
+  '<b>根因是单候选定价</b>：距离场打分 22 μs/候选 vs ICP 73 ms/候选，差 3300 倍；'
+  '我们枚举 650 候选+精配 1 次，多起点 ICP 要按 ICP 价格付 K 次。</div></div>')
+
+# ---------- 非 ICP 基线（NDT / 多起点 ICP / Scan Context）----------
+_offs = ["0.5", "1.0", "1.5", "2.0", "2.5", "3.0"]
+_MNAME = {"pure": "纯 ICP（单起点）",
+          "ndt": "NDT（已调参：1.0 m / eig0.50 / 3dof）",
+          "kicp": "多起点 ICP K=9（世界轴 ±2 m）",
+          "kicp_along": "多起点 ICP K=15（沿航向 ±3 m / 1.5 m）",
+          "ours": "<b>本方法</b>"}
+A('<div class="card"><h3 style="margin-top:0">非 ICP 基线与多起点基线（同一 69 干净帧、同一相对判据、同一真值+d 先验）</h3>')
+A('<table><tr><th>方法</th><th class="num">0.5</th><th class="num">1.0</th>'
+  '<th class="num">1.5</th><th class="num">2.0</th><th class="num">2.5</th>'
+  '<th class="num">3.0 m</th></tr>')
+for k in ["pure", "ndt", "kicp", "kicp_along", "ours"]:
+    cells = []
+    for o in _offs:
+        f = BL["summary"][o][k]["fail"] * 100
+        col = "#4ade80" if f <= 12 else ("#fbbf24" if f <= 50 else "#f87171")
+        cells.append(f'<td class="num" style="color:{col}">{f:.0f}%</td>')
+    A(f'<tr><td>{_MNAME[k]}</td>' + "".join(cells) + '</tr>')
+A('</table>')
+A('<div class="figcap">NDT 是<b>调参后</b>的最优配置（9 配置 × 78 帧 × 7 偏移扫出来的，'
+  '库默认 <code>eig=1e-3</code> 那一档是 97.6% 失败，属参数假象，不作基线）；'
+  '各行耗时见第 8 节（同 16 核、常驻进程池）。'
+  '两组都在 d=1.0 m 附近已被本方法拉开，但注意多起点 ICP 在个别列出现 0%——'
+  '这是格点相位，不是方法更强，下表解释。</div></div>')
+
+A('<div class="card"><h3 style="margin-top:0">Scan Context 基线（无先验位姿线，与上表不可混）</h3>')
+A('<table><tr><th>路径</th><th class="num">成功</th><th class="num">成功率</th><th>说明</th></tr>')
+_n = BL["n_clean"]
+_sc_i = round(BL["summary"]["0.5"]["sc_icp"]["n_ok"] * 0 + (1 - BL["summary"]["0.5"]["sc_icp"]["fail"]) * _n)
+_sc_o = round((1 - BL["summary"]["0.5"]["sc_ours"]["fail"]) * _n)
+A(f'<tr><td>Scan Context → 单次 ICP</td><td class="num">{_sc_i}/{_n}</td>'
+  f'<td class="num" style="color:#f87171">{100*(1-BL["summary"]["0.5"]["sc_icp"]["fail"]):.1f}%</td>'
+  f'<td class="dim">检索给种子，单次精配</td></tr>')
+A(f'<tr><td>Scan Context → 本方法搜索</td><td class="num">{_sc_o}/{_n}</td>'
+  f'<td class="num" style="color:#2dd4bf">{100*(1-BL["summary"]["0.5"]["sc_ours"]["fail"]):.1f}%</td>'
+  f'<td class="dim">同一批种子，只换后端</td></tr>')
+A('</table>')
+A(f'<div class="figcap">同一 SC 种子换后端：+{_sc_o-_sc_i}/−0，精确二项 p=1.95e-03。'
+  f'SC 检索本身 {BL["sc_ok_rate"]*100:.0f}% 命中，位置误差 p50 '
+  f'{BL["sc_pos_err_p50"]:.2f} m / p90 {BL["sc_pos_err_p90"]:.2f} m，'
+  f'误差 &lt;2 m 占 {BL["sc_lt2m"]*100:.0f}%；单帧检索 '
+  f'{sorted(r["t_sc"] for r in BL["rows"])[len(BL["rows"])//2]:.1f} ms。'
+  '它只给 xy + 绝对 yaw，z 与 roll/pitch 借用查询帧先验，'
+  '所以这一行是<b>"没有先验位姿"的难度线</b>，不能和上表的"真值+d"直接比。'
+  'SC+ICP 的 37.7% 全程不随 d 变化——因为 SC 与 d 无关，破坏来自库帧间距（~2 m）的位置量化。</div></div>')
 
 # ---------- A2 ----------
 A('<h2>9 · A2 验收判据：修正后重新标定</h2>')
