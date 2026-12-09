@@ -1,0 +1,33 @@
+{
+ "ours_deploy_ms": 62.412039999998115,
+ "ours_search_ms": 14.47774150000214,
+ "ours_refine_ms": 47.934298499995975,
+ "ours_search_16core_ms": 21.572335999735515,
+ "ours_search_1core_ms": 159.95633300190093,
+ "single_refine_ms": 73.49839299968153,
+ "n_time_samples": 414,
+ "time_agg": "pooled-sample median over 69 clean frames x 6 offsets",
+ "kicp": {
+  "15": {
+   "wall_ms": 230.4247599986411,
+   "cpu_s": 1.113436012483362,
+   "ratio_wall": 3.7,
+   "ratio_cpu_budget": 11.1,
+   "min_ms": null
+  },
+  "21": {
+   "wall_ms": 372.12089199965703,
+   "cpu_s": 1.5817868534741137,
+   "ratio_wall": 6.0,
+   "ratio_cpu_budget": 15.8,
+   "min_ms": null
+  },
+  "39": {
+   "wall_ms": 499.03074249778,
+   "cpu_s": 2.94169324799077,
+   "ratio_wall": 8.0,
+   "ratio_cpu_budget": 29.4,
+   "min_ms": null
+  }
+ }
+}
