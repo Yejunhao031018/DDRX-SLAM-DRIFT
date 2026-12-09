@@ -658,6 +658,17 @@ switching is disabled is consistent with an uncorrected attitude/lateral
 component surviving a purely translational correction---the same ``the guess
 is out of the basin'' regime we target.
 
+A close parallel is a recent LiDAR-centric relocalization system for
+high-speed racing on a known track (Yas Marina, up to $70$\,m/s, mean
+registration $<20$\,ms on $150$\,k points) that attacks \emph{latency} at the
+systems level: a GNSS-disciplined unified time base, GPU-accelerated deskewing,
+hash-based local-map retrieval and redundancy-aware sensor
+selection~\cite{timreloc}. Our work is orthogonal and complementary---they
+reduce the size of the stale pose before registration; we recover the pose when
+that reduction is insufficient. Their $0.765$\,m mean GNSS-relative deviation
+is the same order as our $\sim1$\,m basin median, which is exactly the regime
+where ``shrink the delay'' stops being enough.
+
 Correlative (distance-field) scan matching is the Cartographer
 lineage~\cite{cartographer}; we adopt its core idea---score many hypotheses
 against a distance field without gradient descent---but for a different
@@ -809,6 +820,10 @@ unknown measurement delays,'' in \emph{Proc. MFI}, 2026, arXiv:2607.03699.
 2026.
 \bibitem{tmech} ``Delay-aware multimodal asynchronous fusion for localization
 in autonomous racing,'' \emph{IEEE/ASME Trans. Mech.}, 2026.
+\bibitem{timreloc} R.~Peng, T.~Wang, T.~Zhang, Y.~Cai, X.~Ning, M.~Fu, R.~Jin,
+and Y.~Yang, ``Real-time and robust LiDAR-centric localization system for
+high-speed autonomous racing,'' \emph{IEEE Trans. Instrum. Meas.}, vol.~75,
+2026, art.~8513215.
 \end{thebibliography}
 
 \end{document}
