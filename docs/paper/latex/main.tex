@@ -82,8 +82,8 @@ nearest-neighbour query---no gradient descent, hence no wrong minimum---and one
 point-to-plane refinement restores metric accuracy. On $69$ clean frames this
 holds the large-offset failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m against
 $16$--$100\%$ for single-start ICP, at $\sim64$\,ms/frame, flat in offset. The
-binding constraint is grid \emph{quantisation}, not the search range; each
-grid's half-step must fit inside the refinement basin of its own dimension. A
+binding constraint is grid \emph{quantisation}, not the search range; the
+final grid's half-step must fit the refinement basin of its own dimension. A
 \emph{two-signal acceptance test}
 (inlier ratio and refinement RMS) turns silent mis-registration into detectable
 rejection ($82\%$ accepted, $1.0\%$ false accepts). The method is speed-bounded
@@ -170,9 +170,10 @@ then run a single point-to-plane refinement. This holds the large-offset
 failure rate at $4$--$12\%$ over $0.5$--$3.0$\,m at $\sim 64$\,ms/frame.
 
 \item \textbf{A half-step rule on both grids.} The constraint is grid
-quantisation, not range: a step's \emph{half}-step must fit inside the
-refinement basin \emph{of its own dimension} ($\sim0.7^\circ$ in yaw,
-$0.85$\,m median in translation). Halving the $2.5^\circ$ yaw step drops
+quantisation, not range: on the final grid before refinement, a step's
+\emph{half}-step must fit inside the basin \emph{of its own dimension}
+($\sim0.7^\circ$ in yaw, $0.85$\,m median in translation). Halving the
+$2.5^\circ$ yaw step drops
 attitude-induced failure from $40\%$ to $12\%$ at no time cost. But in a wide
 recovery window the same rule inverts the diagnosis: with \emph{zero} yaw error
 the window still fails $19\%$ and refining yaw makes it worse---the $1.5$\,m
